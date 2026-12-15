@@ -2,7 +2,8 @@
 """sess — 翻 Claude Code、Antigravity 和 Codex 的本地会话记录（只读）。
 
   sess list [-d 天数=7 | -a] [-k 关键词]  最近的会话：时间、来源、id、标题、目录、第一句话
-  sess grep 正则 [-d 天数=30 | -a] [-r user|ai|tool|all] [-n 条数=40] [-w 片段宽=160] [-i] [--sub]
+  sess grep 正则 [正则 …] [-d 天数=30 | -a] [-r user|ai|tool|all] [-n 条数=40] [-w 片段宽=160] [-i] [--sub]
+                                       写几个词时，一场里每个词都搜到才算命中，词可以在不同的消息里
                                        -r 默认 user+ai；tool 搜命令和命令输出
                                        默认不含子代理的对话，--sub 把它们也搜进来
   sess show ID [-r user|ai|all] [--tools] [--tail N] [-w 每段最多字数] [-g 正则 [-C 条数=2] [-i]]
@@ -537,7 +538,9 @@ def label(role, src, grep=False):
 
 
 def cmd_grep(a):
-    pat = re.compile(a.pattern, re.I if a.ignore_case else 0)
+    # 写了几个词时，一场会话要把每个词都搜到才算命中，词可以落在不同的消息里
+    pats = [re.compile(p, re.I if a.ignore_case else 0) for p in a.pattern]
+    multi, partial = len(pats) > 1, 0
     # -r user 只指真人说的话；子代理收到的消息不搜，原文就是发送方那边的汇报，搜了会一段话命中两次
     text = {'user', 'brief', 'followup'} | AI_SIDE
     want = {'user': {'user'}, 'claude': AI_SIDE, 'ai': AI_SIDE, 'tool': {'call', 'result'}, 'all': text | {'call', 'result'}}.get(a.role, text)
@@ -552,23 +555,28 @@ def cmd_grep(a):
             if role == 'title':
                 title = s
             elif role.partition(':')[0] in want:
-                mt = pat.search(s)
-                if mt:
+                ms = [(i, mt) for i, p in enumerate(pats) if (mt := p.search(s))]
+                if ms:
+                    mt = ms[0][1]
                     lo = max(0, mt.start() - a.width // 2)
                     snip = ('…' if lo else '') + ' '.join(s[lo:mt.end() + a.width // 2].split()) + '…'
-                    cand.append(((ts, role, mt.start(), snip), snip))
+                    cand.append(((ts, role, mt.start(), snip), snip, [i for i, _ in ms]))
         if not recent(last, m, a.days):
             continue
         scanned += 1
+        if multi and len({i for c in cand for i in c[2]}) < len(pats):
+            partial += bool(cand)
+            continue
         # 分叉出来的会话带着同样的历史：同一句话只在先遇到的那场里展开，后面的场次注明和谁重复。
         # Antigravity 的时间只到秒，同一步的几条命令时间相同，所以同一场里的相同记录不算重复
         hits, same = [], Counter()
-        for key, snip in cand:
+        for key, snip, which in cand:
             if key[0] and seen.get(key, me) != me:
                 same[seen[key]] += 1
             else:
                 seen[key] = me
-                hits.append((key[0], key[1], snip))
+                hits.append((key[0], key[1], snip, which))
+        hits.sort(key=lambda h: -len(h[3]))  # 一条里含的词越多越靠前，同样多的保持时间顺序
         title = title or '（无标题）'
         same_note = '；'.join(f'{n} 处和 {o} 相同' for o, n in same.most_common()) if same else ''
         if not hits:
@@ -578,13 +586,16 @@ def cmd_grep(a):
         if shown >= a.max:  # 到了显示上限也接着扫完，只是不展开，免得较早的会话被悄悄丢掉
             folded.append(f'  {SRC_NAME[src]}  {me}  {title}  {len(hits)} 处')
             continue
-        print(f"\n== {SRC_NAME[src]}  {me}  {title}  共 {len(hits)} 处" + (f'（另有{same_note}，分叉会话共有的历史）' if same else ''))
-        for ts, role, snip in hits[:max(1, a.per)]:
+        together = sum(len(h[3]) == len(pats) for h in hits)
+        print(f"\n== {SRC_NAME[src]}  {me}  {title}  共 {len(hits)} 处" + (f'，{together} 处几个词在同一条里' if multi else '')
+              + (f'（另有{same_note}，分叉会话共有的历史）' if same else ''))
+        for ts, role, snip, which in hits[:max(1, a.per)]:
             d = local(ts)
-            print(f"  {d:%m-%d %H:%M} " if d else '  ', f'[{label(role, src, grep=True)}]', snip)
+            words = ' · ' + '+'.join(a.pattern[i] for i in which) if multi else ''
+            print(f"  {d:%m-%d %H:%M} " if d else '  ', f'[{label(role, src, grep=True)}{words}]', snip)
             shown += 1
-        jump = f'sess show {short(own_id(f, src), src)} -g {shlex.quote(a.pattern)}' + (' -i' if a.ignore_case else '') \
-            + (' --tools' if any(r in ('call', 'result') for _, r, _ in hits) else '') + (' -s codex' if src == 'codex' else '')
+        jump = f"sess show {short(own_id(f, src), src)} -g {shlex.quote('|'.join(a.pattern))}" + (' -i' if a.ignore_case else '') \
+            + (' --tools' if any(h[1] in ('call', 'result') for h in hits) else '') + (' -s codex' if src == 'codex' else '')
         more = f'这场还有 {len(hits) - a.per} 处；' if len(hits) > a.per else ''
         print(f'  （{more}看前后文：{jump}）')
     if forks:
@@ -594,12 +605,15 @@ def cmd_grep(a):
         print(f'\n到了 -n {a.max} 条的显示上限，下面 {len(folded)} 场也有命中但没展开（加 -n 调大，或缩小 -d）：')
         print('\n'.join(folded[:150]) + (f'\n  …另有 {len(folded) - 150} 场' if len(folded) > 150 else ''))
     span = f'最近 {a.days:g} 天的' if a.days is not None else '全部'
+    part_note = f'；另有 {partial} 场只搜到其中一部分词' if partial else ''
     if not shown:
         print(f'没有匹配（扫了{span} {scanned} 场' + ('' if want & {'call'} else '，只搜了用户和 AI 的正文；命令和命令输出加 -r all')
-              + ('' if a.sub else '，子代理的对话加 --sub') + ('；更早的加 -d 天数或 -a' if a.days is not None else '') + '）'
-              + ('\nCodex 压缩归档默认不纳入日常扫描，需要的话加 -s codex' if a.src is None else ''))
+              + ('' if a.sub else '，子代理的对话加 --sub') + ('；更早的加 -d 天数或 -a' if a.days is not None else '') + part_note + '）'
+              + ('\nCodex 压缩归档默认不纳入日常扫描，需要的话加 -s codex' if a.src is None else '')
+              + (f'\n空格连在一起是当成一整串去找的；要几个词都出现、不必挨着，分开写：sess grep {" ".join(map(shlex.quote, a.pattern[0].split()))}'
+                 if not multi and len(a.pattern[0].split()) > 1 else ''))
         sys.exit(1)
-    print(f'\n扫了{span} {scanned} 场，{len(set(seen.values()))} 场有命中' + (f'，另有 {len(forks)} 场分叉会话含同样的内容' if forks else ''))
+    print(f'\n扫了{span} {scanned} 场，{len(set(seen.values()))} 场有命中' + (f'，另有 {len(forks)} 场分叉会话含同样的内容' if forks else '') + part_note)
 
 
 def cmd_show(a):
@@ -683,7 +697,7 @@ def main():
         p.add_argument('-a', dest='all', action='store_true', help='不限时间')
         p.set_defaults(days_default=n)
     p = sub.add_parser('list'); days_opt(p, 7); p.add_argument('-k', dest='keyword'); src_opt(p); p.set_defaults(fn=cmd_list)
-    p = sub.add_parser('grep'); p.add_argument('pattern'); days_opt(p, 30)
+    p = sub.add_parser('grep'); p.add_argument('pattern', nargs='+'); days_opt(p, 30)
     p.add_argument('-r', dest='role', default='text', choices=['text', 'user', 'ai', 'claude', 'tool', 'all']); p.add_argument('-n', dest='max', type=int, default=40)
     p.add_argument('-w', dest='width', type=int, default=160); p.add_argument('-i', dest='ignore_case', action='store_true')
     p.add_argument('--per', type=int, default=5, help='每场最多显示几处')

@@ -155,6 +155,40 @@ class TestSessCLI(unittest.TestCase):
         self.assertIn("⟦pytest⟧", r_show.stdout)
         self.assertIn("3 passed", r_show.stdout)
 
+    def test_grep_multiple_terms_match_across_messages(self):
+        now = time.time()
+
+        def session(title, *texts):
+            items = [{"type": "custom-title", "customTitle": title}]
+            for i, t in enumerate(texts):
+                ts = f"2026-12-10T10:0{i}:00Z"
+                if i % 2 == 0:
+                    items.append({"type": "user", "timestamp": ts, "origin": {"kind": "human"}, "message": {"content": t}})
+                else:
+                    items.append({"type": "assistant", "timestamp": ts, "message": {"content": [{"type": "text", "text": t}]}})
+            return items
+
+        proj = self.claude_root / "thesis"
+        self._write_jsonl(proj / "cccc3333-0000-0000-0000-000000000003.jsonl",
+                          session("Spread", "开题报告怎么写", "先定选题", "中期检查要交什么"), mtime=now - 30)
+        self._write_jsonl(proj / "dddd4444-0000-0000-0000-000000000004.jsonl",
+                          session("Together", "开题和中期的时间表"), mtime=now - 20)
+        self._write_jsonl(proj / "eeee5555-0000-0000-0000-000000000005.jsonl",
+                          session("OnlyOne", "开题报告的格式"), mtime=now - 10)
+
+        r = self.run_sess("grep", "开题", "中期", "-a")
+        self.assertIn("Spread  共 2 处，0 处几个词在同一条里", r.stdout)
+        self.assertIn("Together  共 1 处，1 处几个词在同一条里", r.stdout)
+        self.assertIn("[用户 · 开题+中期]", r.stdout)
+        self.assertNotIn("OnlyOne", r.stdout)
+        self.assertIn("2 场有命中；另有 1 场只搜到其中一部分词", r.stdout)
+        self.assertIn("-g '开题|中期'", r.stdout)
+
+        # 几个词写进一对引号时按一整串找；没搜到要提示分开写
+        r_phrase = self.run_sess("grep", "开题 中期", "-a", check=False)
+        self.assertEqual(r_phrase.returncode, 1)
+        self.assertIn("分开写", r_phrase.stdout)
+
     def test_antigravity_parent_and_subagent_roles(self):
         now = time.time()
         self.anti_root.mkdir(parents=True, exist_ok=True)

@@ -65,6 +65,9 @@ sess list
 # 正则全文搜最近 30 天正文（自动折叠分叉重复，并输出下钻命令）
 sess grep "refresh_token" -i
 
+# 几个词分开写：同一场会话里每个词都出现才算命中，词可以落在不同的消息里
+sess grep 开题 中期 查重
+
 # 搜跑过的命令和命令输出 / 把子代理对话也搜进来
 sess grep "pytest" -r tool
 sess grep "锁文件哈希" --sub
