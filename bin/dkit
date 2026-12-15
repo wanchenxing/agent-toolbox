@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""dkit: 照片做成扫描件 PDF、合并 PDF。读文档、搜文档、把 PDF 页渲染成图用 peek。
+
+Examples:
+  dkit scan photo1.jpg photo2.jpg -o scanned.pdf --mode clean
+  dkit scan 手机扫描.pdf -o scanned.pdf        # PDF 每一页都处理
+  dkit pdf-merge a.pdf b.pdf -o merged.pdf
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import fitz  # PyMuPDF
+import numpy as np
+from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps, ImageSequence, UnidentifiedImageError
+
+
+def check_inputs(inputs: list[Path], output: Path) -> None:
+    for p in inputs:
+        if not p.exists():
+            raise FileNotFoundError(f"找不到文件：{p}")
+        if output.exists() and os.path.samefile(p, output):
+            raise RuntimeError(f"输出和输入是同一个文件（{output}），换一个输出文件名")
+
+
+def save_pdf(pdf, output: Path) -> None:
+    """先写到旁边的临时文件再改名，中途出错不会毁掉已有的输出。"""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_name(f".{output.stem}.dkit{os.getpid()}.pdf")
+    try:
+        pdf.save(str(tmp), deflate=True, garbage=3)
+        os.replace(tmp, output)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def flatten_paper(im: Image.Image) -> Image.Image:
+    # 估出“纸本身有多亮”（缩小后取局部最亮，把字和章抹掉，再模糊），三个颜色通道各自除以它：
+    # 纸变白、阴影和偏色去掉，红章和蓝色签字的颜色留着。先转灰度再处理的话章会变成黑的。
+    k = max(1, min(im.width, im.height) // 400)
+    small = im.resize((max(1, im.width // k), max(1, im.height // k)), Image.BOX)
+    r = max(3, min(small.width, small.height) // 40)
+    m = small.filter(ImageFilter.MaxFilter(2 * (r // 2) + 1))
+    # 只这样估的话，照片、深色表头、实心色块会被当成“这里的纸本来就这么暗”而洗白。在更小的图上先取局部最亮、
+    # 再取局部最暗（窗口约短边的三分之一），得到“按周围纸面估”的亮度；只在它比上面的估计亮出三到四成半以上时才换用：
+    # 照片和深色块比周围的纸暗得多，阴影一般暗不了这么多，照样去掉。合成图上量出来的分界，再低阴影会留成灰的，再高照片会变淡
+    s = 64 / min(m.size)
+    tiny = m.resize((max(1, round(m.width * s)), max(1, round(m.height * s))), Image.BOX)
+    fill = np.asarray(tiny.filter(ImageFilter.MaxFilter(23)).filter(ImageFilter.MinFilter(23)).resize(small.size, Image.BILINEAR),
+                      dtype=np.float32)
+    m = np.asarray(m, dtype=np.float32)
+    w = np.clip((1 - m.mean(2, keepdims=True) / np.maximum(fill.mean(2, keepdims=True), 1) - 0.3) / 0.15, 0, 1)
+    bg = Image.fromarray((m + w * (fill - m)).astype(np.uint8)).filter(ImageFilter.GaussianBlur(r))
+    bg = np.asarray(bg.resize(im.size, Image.BILINEAR), dtype=np.float32)
+    arr = np.asarray(im, dtype=np.float32)
+    return Image.fromarray(np.clip(arr * 255.0 / np.maximum(bg, 20.0), 0, 255).astype(np.uint8), "RGB")
+
+
+def to_rgb8(im: Image.Image) -> Image.Image:
+    if im.mode.startswith("I;16") or im.mode in ("I", "F"):
+        # 16 位灰度图直接 convert 会把所有像素截成纯白，要先按比例缩到 8 位
+        a = np.asarray(im, dtype=np.float64)
+        top = 65535.0 if im.mode.startswith("I;16") or a.max() > 255 else (255.0 if a.max() > 1 else 1.0)
+        im = Image.fromarray(np.clip(a * 255.0 / top, 0, 255).astype(np.uint8), "L")
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+        im = im.convert("RGBA")  # 透明的地方垫白纸；不垫的话透明处会变成黑的
+        im = Image.alpha_composite(Image.new("RGBA", im.size, (255, 255, 255, 255)), im)
+    return im.convert("RGB")
+
+
+PDF_DPI = 300
+PDF_MAX_SIDE = 7000  # 超大幅面（图纸、海报）按 300dpi 渲染会有几亿像素，长边超过这个数就降低 dpi
+
+
+def pdf_pages(path: Path):
+    """PDF 逐页渲染成 8 位 RGB，一次只在内存里放一页。交出 (页码, 图, 这页原本有没有文字层)。"""
+    doc = fitz.open(str(path))
+    try:
+        if doc.needs_pass:
+            raise RuntimeError(f"{path} 有打开密码，先解密再扫描")
+        for pno, page in enumerate(doc, 1):
+            long_in = max(page.rect.width, page.rect.height) / 72
+            dpi = max(1, min(PDF_DPI, int(PDF_MAX_SIDE / long_in))) if long_in else PDF_DPI
+            pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            del pix
+            # 按字数判断：扫描软件常在每页留一行水印或页码，不能一有字就当成电子版
+            has_text = len(re.sub(r"\s", "", page.get_text())) >= 20
+            yield pno, im, has_text
+    finally:
+        doc.close()
+
+
+def load_pages(path: Path):
+    """一个文件里的每一页，逐页交出 (页码, 摆正了的 8 位 RGB 图, 原本有没有文字层)。
+    PDF 逐页渲染，页码从 1 数；图片文件（多页 TIFF 有好几页）页码是 None，文字层恒为 False。"""
+    with open(path, "rb") as fh:
+        is_pdf = fh.read(1024).lstrip().startswith(b"%PDF")
+    if is_pdf:
+        yield from pdf_pages(path)
+        return
+    tmp = None
+    try:
+        try:
+            im = Image.open(path)
+        except UnidentifiedImageError:
+            # HEIC 这类 Pillow 不认识的格式，交给系统自带的 sips 转成 PNG 再读
+            fd, tmp = tempfile.mkstemp(suffix=".png", prefix="dkit_")
+            os.close(fd)
+            r = subprocess.run(["/usr/bin/sips", "-s", "format", "png", str(path), "--out", tmp], capture_output=True)
+            if r.returncode != 0 or os.path.getsize(tmp) == 0:
+                raise RuntimeError(f"读不了这张图：{path}")
+            im = Image.open(tmp)
+        for frame in ImageSequence.Iterator(im):
+            yield None, to_rgb8(ImageOps.exif_transpose(frame.copy())), False
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def spans(nums: list[int]) -> str:
+    """[1,2,3,5] 写成 1–3、5。"""
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(str(nums[i]) if i == j else f"{nums[i]}–{nums[j]}")
+        i = j + 1
+    return "、".join(out)
+
+
+DOCQUAD_SWIFT = r"""
+import Vision
+import Foundation
+let handler = VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1]), options: [:])
+let req = VNDetectDocumentSegmentationRequest()
+try handler.perform([req])
+if let o = req.results?.first {
+  var s = String(o.confidence)
+  let pts: [CGPoint] = [o.topLeft, o.topRight, o.bottomRight, o.bottomLeft]
+  for p in pts { s += String(format: " %.5f %.5f", Double(p.x), Double(p.y)) }
+  print(s)
+}
+"""
+
+
+def docquad_bin() -> Path:
+    h = hashlib.sha1(DOCQUAD_SWIFT.encode()).hexdigest()[:10]
+    cache = Path.home() / ".cache" / "dkit"
+    exe = cache / f"docquad-{h}"
+    if not exe.exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        src = cache / f"docquad-{h}.swift"
+        src.write_text(DOCQUAD_SWIFT)
+        r = subprocess.run(["/usr/bin/swiftc", "-O", str(src), "-o", str(exe)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("编译找纸张边框的 Vision 小工具失败：" + r.stderr[-500:])
+    return exe
+
+
+def vision_quad(small: Image.Image) -> np.ndarray | None:
+    """macOS 自带的文档框检测（备忘录扫描文稿用的同一个），返回左上、右上、右下、左下四个角的像素坐标。非 macOS 环境跳过自动裁边。"""
+    if sys.platform != "darwin" or not Path("/usr/bin/swiftc").exists():
+        return None
+    fd, tmp = tempfile.mkstemp(suffix=".png", prefix="dkit_")
+    os.close(fd)
+    try:
+        small.save(tmp)
+        r = subprocess.run([str(docquad_bin()), tmp], capture_output=True, text=True, timeout=60)
+    finally:
+        os.unlink(tmp)
+    parts = r.stdout.split()
+    if r.returncode != 0 or len(parts) != 9 or float(parts[0]) < 0.3:  # 置信度太低：纯噪声图也会给出一个框
+        return None
+    v = [float(x) for x in parts[1:]]
+    return np.array([[v[i] * small.width, (1 - v[i + 1]) * small.height] for i in range(0, 8, 2)])
+
+
+def refine_side(P: np.ndarray, p0, p1, inward, band: int):
+    """Vision 的框常常压在信封、桌布的边上。沿这条边取 48 个点，每个点往里外各看 band 个像素，
+    找“往纸里走突然变亮”的台阶；有两道台阶时取靠里的那道（外面那道多半是信封和桌子的交界），再拟合成直线。"""
+    h, w = P.shape
+    d = p1 - p0
+    offs = np.arange(-band, band + 1, dtype=np.float32)
+    hits = []
+    for t in np.linspace(0.08, 0.92, 48):
+        c = p0 + d * t
+        x, y = (c[None, :] + offs[:, None] * inward[None, :]).T
+        ok = (x >= 0) & (x <= w - 1) & (y >= 0) & (y <= h - 1)
+        if ok.sum() < len(offs) * 0.6:
+            continue
+        prof = np.full(len(offs), np.nan, np.float32)
+        prof[ok] = P[y[ok].round().astype(int), x[ok].round().astype(int)]
+        g = np.diff(prof)
+        if np.all(np.isnan(g)) or np.nanmax(g) < 6:
+            continue
+        k = np.where(g >= 0.5 * np.nanmax(g))[0].max()
+        hits.append(c + (offs[k] + 0.5) * inward)
+    if len(hits) < 12:
+        return None
+    H = np.array(hits)
+    for _ in range(3):
+        m = H.mean(0)
+        n = np.linalg.svd(H - m)[2][1]
+        r = np.abs((H - m) @ n)
+        keep = r < 3 * (np.median(r) + 0.5)
+        if keep.sum() < 10:
+            break
+        H = H[keep]
+    m = H.mean(0)
+    return m, np.linalg.svd(H - m)[2][0]
+
+
+def plausible_quad(q: np.ndarray, w: int, h: int) -> bool:
+    sides = [np.linalg.norm(q[(i + 1) % 4] - q[i]) for i in range(4)]
+    if min(sides) < 1:
+        return False
+    if max(sides[0], sides[2]) / min(sides[0], sides[2]) > 1.5 or max(sides[1], sides[3]) / min(sides[1], sides[3]) > 1.5:
+        return False
+    for i in range(4):
+        a, b = q[i - 1] - q[i], q[(i + 1) % 4] - q[i]
+        if not 60 <= np.degrees(np.arccos(np.clip(a @ b / np.linalg.norm(a) / np.linalg.norm(b), -1, 1))) <= 120:
+            return False
+    x, y = q[:, 0], q[:, 1]
+    area = 0.5 * abs(x @ np.roll(y, -1) - y @ np.roll(x, -1))
+    return area >= 0.15 * w * h and (x > -0.1 * w).all() and (x < 1.1 * w).all() and (y > -0.1 * h).all() and (y < 1.1 * h).all()
+
+
+def find_paper(im: Image.Image) -> np.ndarray | None:
+    s = min(1.0, 1000 / max(im.size))
+    small = im.resize((round(im.width * s), round(im.height * s)), Image.BILINEAR) if s < 1 else im
+    s = small.width / im.width
+    q = vision_quad(small)
+    if q is None:
+        return None
+    # 纸：亮、颜色淡；牛皮纸信封、木桌、阴影：暗或颜色浓
+    a = np.asarray(small, dtype=np.float32)
+    mx, mn = a.max(2), a.min(2)
+    P = np.asarray(Image.fromarray(np.clip(mx - 1.5 * (mx - mn), 0, 255).astype(np.uint8))
+                   .filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32)
+    band = max(8, int(0.05 * min(small.size)))
+    center = q.mean(0)
+    lines = []
+    for i in range(4):
+        p0, p1 = q[i], q[(i + 1) % 4]
+        u = (p1 - p0) / np.linalg.norm(p1 - p0)
+        n = np.array([-u[1], u[0]])
+        lines.append(refine_side(P, p0, p1, n if n @ (center - p0) > 0 else -n, band))
+    out = q.copy()
+    for i in range(4):
+        if lines[i - 1] is None or lines[i] is None:
+            continue
+        (p, d), (r, e) = lines[i - 1], lines[i]
+        A = np.array([d, -e]).T
+        if abs(np.linalg.det(A)) > 1e-6:
+            c = p + np.linalg.solve(A, r - p)[0] * d
+            if np.linalg.norm(c - q[i]) < 2 * band:
+                out[i] = c
+    out /= s
+    return out if plausible_quad(out, im.width, im.height) else None
+
+
+def warp_paper(im: Image.Image, q: np.ndarray) -> tuple[Image.Image, Image.Image]:
+    w = max(np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[2] - q[3]))
+    h = max(np.linalg.norm(q[3] - q[0]), np.linalg.norm(q[2] - q[1]))
+    r = h / w
+    for a4 in (297 / 210, 210 / 297):  # 斜着拍时量出来的长宽比不准；接近 A4 就按 A4 摆
+        if abs(r - a4) / a4 < 0.06:
+            h = w * a4
+    W, H = round(w), round(h)
+    dst = [(0, 0), (W, 0), (W, H), (0, H)]
+    A, b = [], []
+    for (x, y), (X, Y) in zip(dst, q):
+        A += [[x, y, 1, 0, 0, 0, -X * x, -X * y], [0, 0, 0, x, y, 1, -Y * x, -Y * y]]
+        b += [X, Y]
+    coeffs = tuple(np.linalg.solve(np.array(A, float), np.array(b, float)))
+    # 纸有一角伸出了照片时，那块先垫黑、清理完再刷白：垫白的话，去阴影会把它当成纸的亮度，旁边的纸边就发黄
+    page = im.transform((W, H), Image.PERSPECTIVE, coeffs, Image.BICUBIC, fillcolor=(0, 0, 0))
+    outside = Image.new("L", im.size, 0).transform((W, H), Image.PERSPECTIVE, coeffs, Image.NEAREST, fillcolor=255)
+    return page, outside
+
+
+def text_skew(im: Image.Image) -> float:
+    """纸弯了或者字本来就没印正时，按纸边拉正后字还是斜的；转到“文字一行行最整齐”的角度。"""
+    k = max(1.0, im.width / 1000)
+    g = im.convert("L").resize((round(im.width / k), round(im.height / k)), Image.BILINEAR)
+    ink = g.point(lambda v: 255 if v < 128 else 0)
+    if np.asarray(ink).mean() < 0.5:  # 字太少，量不准
+        return 0.0
+
+    def score(a: float) -> float:
+        rows = np.asarray(ink.rotate(a, resample=Image.BILINEAR), dtype=np.float32).sum(1)
+        return float(np.sum(np.diff(rows) ** 2))
+
+    best = max(np.arange(-5, 5.01, 0.25), key=score)
+    best = max(np.arange(best - 0.25, best + 0.251, 0.02), key=score)
+    return 0.0 if abs(best) < 0.05 else float(best)
+
+
+def clean_scan_image(im: Image.Image, mode: str, contrast: float) -> Image.Image:
+    if mode == "color":
+        im = ImageOps.autocontrast(im, cutoff=1)
+        im = ImageEnhance.Contrast(im).enhance(contrast)
+        im = ImageEnhance.Sharpness(im).enhance(1.3)
+        return im
+
+    # 去阴影后纸面还有皱褶和纸纹，比纸色稍暗一点的一律算白，明显暗的才算墨迹；三个通道分开算，红章蓝字的颜色不丢
+    norm = np.asarray(flatten_paper(im), dtype=np.float32)
+    norm = np.clip((norm - 90.0) / (215.0 - 90.0), 0, 1) ** 1.2
+    norm = ImageEnhance.Sharpness(Image.fromarray((norm * 255).astype(np.uint8), "RGB")).enhance(1.4)
+    if mode == "gray":
+        return norm.convert("L").convert("RGB")
+    if mode == "bw":
+        return norm.convert("L").point(lambda p: 255 if p > 185 else 0, mode="1").convert("RGB")
+    return norm
+
+
+def cmd_scan(inputs: list[Path], output: Path, mode: str, contrast: float, quality: int, crop: bool = True) -> dict:
+    check_inputs(inputs, output)
+    pdf = fitz.open()
+    pages_info = []
+    texty: dict[str, list[int]] = {}  # 原本带文字层的页，按文件记
+    for p, pno, im, has_text in ((p, *pg) for p in inputs for pg in load_pages(p)):
+        if has_text:
+            texty.setdefault(str(p), []).append(pno)
+        # PDF 的页面本来就是整页，没有桌面和信封要裁；纠正歪斜照旧
+        quad = find_paper(im) if crop and pno is None else None
+        outside = None
+        if quad is not None:
+            im, outside = warp_paper(im, quad)
+        cleaned = clean_scan_image(im, mode=mode, contrast=contrast)
+        if outside is not None:
+            cleaned.paste((255, 255, 255), mask=outside)
+        skew = text_skew(cleaned) if crop else 0.0  # --no-crop 说好了整张照片原样放进去
+        if skew:
+            cleaned = cleaned.rotate(skew, resample=Image.BICUBIC, fillcolor=(255, 255, 255))
+        buf = io.BytesIO()
+        cleaned.save(buf, format="JPEG", quality=quality, optimize=True)
+        page_px = cleaned.size
+        # 页面按 A4 的宽度定（横图按 A4 横放），高度跟着照片比例走；照片的像素原样放进去，不缩小。
+        # 按 200dpi 换算的话，一张手机照片会变成 38×51 厘米的页面，打印和并进别的 A4 文件都不对。
+        w_pt = 595.28 if cleaned.width <= cleaned.height else 841.89
+        h_pt = w_pt * cleaned.height / cleaned.width
+        page = pdf.new_page(width=w_pt, height=h_pt)
+        page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), stream=buf.getvalue())
+        del im, cleaned, buf
+        info = {"source": str(p), "width": page_px[0], "height": page_px[1],
+                "cropped": quad is not None, "deskew_deg": round(skew, 2)}
+        if pno is not None:
+            info["page"] = pno
+        pages_info.append(info)
+    save_pdf(pdf, output)
+    pdf.close()
+    warnings = [f"{src} 第 {spans(nums)} 页原本带文字层（电子版或已做过文字识别），处理后会变成图片，文字不能再选中和搜索"
+                for src, nums in texty.items()]
+    if crop:
+        flat: dict[str, list] = {}
+        for d in pages_info:
+            if not d["cropped"] and "page" not in d:
+                flat.setdefault(d["source"], []).append(d.get("page"))
+        for src, nums in flat.items():
+            warnings.append(f"没找到像样的纸张边框，整张照片原样放进去了：{src}")
+    return {
+        "output": str(output.resolve()),
+        "pages": len(pages_info),
+        "mode": mode,
+        "size_kb": round(output.stat().st_size / 1024.0, 1),
+        "details": pages_info,
+        "warnings": warnings,
+    }
+
+
+def page_space(pg) -> fitz.Matrix:
+    """PDF 原始坐标 → PyMuPDF 在书签、链接里给的坐标（从裁剪框左上角往下量，再按页面旋转转过）。
+    PyMuPDF 自带的 transformation_matrix 在“旋转加裁剪”的页上少算了裁剪框的偏移，不能直接用。"""
+    return fitz.Matrix(1, 0, 0, -1, -pg.cropbox.x0, pg.mediabox.height - pg.cropbox.y0) * pg.rotation_matrix
+
+
+def cmd_merge(inputs: list[Path], output: Path) -> dict:
+    check_inputs(inputs, output)
+    out = fitz.open()
+    toc, links, labels, any_labels = [], 0, [], False
+    for inp in inputs:
+        src = fitz.open(str(inp))
+        base = len(out)
+        out.insert_pdf(src)
+        # insert_pdf 不带书签，也会丢掉“按名字跳转”的页内链接（浏览器导出的 PDF 里目录跳转全是这种），这里补回去
+        # 页码标签（前言用 i、ii，正文从 1 起这种）：insert_pdf 不带，这里按偏移补回去
+        rules = src.get_page_labels()
+        any_labels = any_labels or bool(rules)
+        if not rules or rules[0]["startpage"] > 0:
+            labels.append({"startpage": base, "prefix": "", "style": "D", "firstpagenum": 1})
+        labels += [{**r, "startpage": r["startpage"] + base} for r in rules]
+        for lvl, title, page, dest in src.get_toc(simple=False):
+            if dest.get("kind") == fitz.LINK_NAMED and isinstance(dest.get("page"), int) and dest["page"] >= 0:
+                page = dest["page"] + 1  # 按名字跳转的书签，有的写法表里的页码是 0，真正的目标页在 dest 里
+            item = [lvl, title, page + base if page > 0 else -1]
+            if page > 0 and dest.get("kind") in (fitz.LINK_GOTO, fitz.LINK_NAMED):  # 带上页内位置，不然都跳到页面顶上
+                d = {k: dest[k] for k in ("zoom", "color", "bold", "italic", "collapse") if k in dest}
+                if "to" in dest:  # 整页显示（/Fit）这类没有目标点，交给 set_toc 放在页面顶上
+                    pg, raw = src[page - 1], fitz.Point(dest["to"])  # 按名字的给的就是 PDF 原始坐标
+                    if dest["kind"] == fitz.LINK_GOTO:
+                        raw *= ~page_space(pg)
+                    # set_toc 写回时按“裁剪框高减 y、再乘旋转矩阵”换算，不管裁剪框的偏移；反着算一遍，写进去的才是原来的坐标
+                    q = raw * ~pg.rotation_matrix
+                    d["to"] = fitz.Point(q.x, pg.cropbox.height - q.y)
+                item.append({"kind": fitz.LINK_GOTO, **d})
+            toc.append(item)
+        for pno in range(len(src)):
+            for ln in src[pno].get_links():
+                if ln.get("kind") == fitz.LINK_NAMED and 0 <= ln.get("page", -1) < len(src):
+                    # 按名字解析出来的目标点是从页面底部往上量的；insert_link 要的是从顶部往下量的，得先换算。
+                    # 没有目标点的（/Fit 这类）放在页面顶上：拿 (0,0) 去换算会变成页面最底下
+                    to = fitz.Point(ln["to"]) * src[ln["page"]].transformation_matrix if "to" in ln else fitz.Point(0, 0)
+                    # 链接区域：get_links 给的是旋转后的坐标，insert_link 按 transformation_matrix 换回去，先换成它要的
+                    frm = ln["from"] * ~page_space(src[pno]) * src[pno].transformation_matrix
+                    out[base + pno].insert_link({"kind": fitz.LINK_GOTO, "from": frm,
+                                                 "page": base + ln["page"], "to": to, "zoom": ln.get("zoom", 0)})
+                    links += 1
+        src.close()
+    if toc:
+        prev = 0
+        for item in toc:  # 层级不能跳级，第一条必须是 1 级；个别文件的书签不守规矩，这里压平
+            item[0] = prev = max(1, min(item[0], prev + 1))
+        out.set_toc(toc)
+    if any_labels:
+        out.set_page_labels(labels)
+    save_pdf(out, output)
+    pages = len(out)
+    out.close()
+    return {"pages": pages, "bookmarks": len(toc), "named_links": links}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="照片做成扫描件 PDF、合并 PDF。读文档、搜文档、把 PDF 页渲染成图用 peek。")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_scan = sub.add_parser("scan", help="把文件照片去阴影、拉正、变清晰，做成扫描件 PDF。输入可以是照片、多页 TIFF、HEIC 或 PDF（PDF 每一页都处理）")
+    p_scan.add_argument("inputs", nargs="+", type=Path, help="照片、多页 TIFF、HEIC 或 PDF，可以混着给，按顺序排进输出")
+    p_scan.add_argument("-o", "--output", type=Path, required=True)
+    p_scan.add_argument("--mode", choices=["clean", "gray", "color", "bw"], default="clean",
+                        help="clean（默认）：纸变白、去阴影，保留红章蓝字的颜色；gray：同样处理后转灰度；color：只调对比度；bw：纯黑白。"
+                             "整页几乎都是照片时 clean 会把照片当成纸洗白，用 color")
+    p_scan.add_argument("--no-crop", action="store_true",
+                        help="不找纸张边框，整张照片原样进 PDF。默认会找出纸张、裁掉桌面和信封、把斜拍拉正；找不到像样的纸张时自动保留整张。PDF 输入不找边框")
+    p_scan.add_argument("--contrast", type=float, default=1.35, help="只用于 --mode color")
+    p_scan.add_argument("--quality", type=int, default=92)
+    p_scan.add_argument("--json", action="store_true")
+
+    p_merge = sub.add_parser("pdf-merge", help="无损合并多个 PDF，保留书签和页内跳转")
+    p_merge.add_argument("inputs", nargs="+", type=Path)
+    p_merge.add_argument("-o", "--output", type=Path, required=True)
+
+    args = ap.parse_args()
+    try:
+        if args.cmd == "scan":
+            res = cmd_scan(args.inputs, args.output, args.mode, args.contrast, args.quality, crop=not args.no_crop)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"Wrote scanned PDF: {res['output']} ({res['pages']} page(s), {res['size_kb']} KB, mode={res['mode']})")
+                for w in res["warnings"]:
+                    print(f"  {w}")
+            return 0
+
+        if args.cmd == "pdf-merge":
+            res = cmd_merge(args.inputs, args.output)
+            print(f"Merged {len(args.inputs)} PDFs -> {args.output}（{res['pages']} 页，书签 {res['bookmarks']} 条"
+                  + (f"，补回页内跳转链接 {res['named_links']} 个" if res["named_links"] else "") + "）")
+            return 0
+
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

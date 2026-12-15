@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""vkit: Deterministic video & audio toolkit (probe, contact sheets, cut, audio).
+
+Designed to eliminate repetitive ad-hoc ffmpeg/ffprobe calls and 60+ individual frame Read calls.
+
+Examples:
+  vkit probe clip.mp4 --scenes --silence --json
+  vkit sheet clip.mp4 -o /tmp/sheets --cols 4 --rows 4 --count 32 --json
+  vkit cut clip.mp4 --start 00:05 --duration 12 -o cut.mp4        # 默认重新编码，帧准确
+  vkit cut clip.mp4 --start 00:05 --end 00:17 -o cut.mp4 --copy    # 不重新编码，快，但起止只能落在关键帧附近
+  vkit audio clip.mp4 -o voice.wav --sr 16000 --mono
+"""
+import argparse
+import bisect
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+
+EXTRA_PATHS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]
+
+
+def find_bin(name: str) -> str:
+    env_path = os.environ.get("PATH", "")
+    search = ":".join(EXTRA_PATHS + [env_path])
+    found = shutil.which(name, path=search)
+    if not found:
+        raise RuntimeError(f"Required binary '{name}' not found in PATH or {EXTRA_PATHS}")
+    return found
+
+
+def run_cmd(cmd: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd[:6])}\n{proc.stderr[-800:]}")
+    return proc
+
+
+def to_sec(s) -> float:
+    """12.5、MM:SS、HH:MM:SS.mmm 都换成秒。"""
+    try:
+        t = 0.0
+        for part in str(s).split(":"):
+            t = t * 60 + float(part)
+        return t
+    except ValueError:
+        raise RuntimeError(f"看不懂这个时间：{s}")
+
+
+def guard_output(inp: Path, out: Path) -> None:
+    # ffmpeg 只在两个路径一字不差时才认得出“输出就是输入”；/tmp 和 /private/tmp 这种换了写法的，它会先把源文件清空
+    if out.exists() and os.path.samefile(inp, out):
+        raise RuntimeError(f"输出和输入是同一个文件（{out}），换一个输出文件名")
+
+
+def run_to(out: Path, build, timeout: float, check=None) -> None:
+    """先写到旁边的临时文件，核对过再改名：失败或超时不会毁掉已有的输出，也不留下半截文件。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.stem}.vkit{os.getpid()}{out.suffix}")
+    try:
+        run_cmd(build(tmp), timeout=timeout)
+        if not tmp.exists() or tmp.stat().st_size == 0:
+            raise RuntimeError("ffmpeg 没有写出任何内容")
+        if check:
+            check(tmp)
+        os.replace(tmp, out)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+# --reencode 时按输出扩展名选编码；写死 H.264/AAC 的话，剪 wav 会得到一个装着 AAC 的坏 wav，输出 webm 必然失败。
+# wav、m4a、aac 的编码要看源音轨，由 audio_codec() 定
+AUDIO_CODECS = {
+    ".wav": None, ".mp3": ["-c:a", "libmp3lame", "-q:a", "2"], ".flac": ["-c:a", "flac"],
+    ".m4a": None, ".aac": None, ".opus": ["-c:a", "libopus"], ".ogg": ["-c:a", "libvorbis"],
+}
+# ffmpeg 能按原名写出的 PCM；蓝光、DVD 那几种只能解码，写的时候换成 24 位
+PCM_ENC = {f"pcm_{t}{b}{e}" for t, b in (("s", 16), ("s", 24), ("s", 32), ("f", 32)) for e in ("le", "be")}
+
+
+def aac_rate(track: dict, channels: int | None = None) -> str:
+    """不低于原片码率，也不低于每声道 96k；单声道、立体声最多 320k，更多声道最多 512k。读不到原码率时按每声道 96k。"""
+    ch = channels or track.get("channels") or 2
+    return f"{min(max(track.get('bit_rate') or 0, 96000 * ch), 320000 if ch <= 2 else 512000) // 1000}k"
+
+
+def wav_codec(track: dict) -> str:
+    """原来是 24 位、32 位或浮点的声音保持原来的位深，其余写 16 位。"""
+    c, bits = track.get("codec") or "", track.get("bits") or 0
+    if c.startswith("pcm_f"):
+        return "pcm_f32le"
+    if c.startswith(("pcm_", "flac", "alac", "wavpack", "tta", "truehd", "mlp")):
+        if bits > 24 or c.startswith("pcm_s32"):
+            return "pcm_s32le"
+        if bits > 16 or c.startswith("pcm_s24"):
+            return "pcm_s24le"
+    return "pcm_s16le"
+
+
+def audio_codec(ext: str, track: dict, k: int | None = None, channels: int | None = None) -> list[str]:
+    """一条音轨的编码参数。k 是输出里第几条音轨（视频输出逐条设）；纯音频输出不带序号。"""
+    sfx = f":{k}" if k is not None else ""
+    c = track.get("codec") or ""
+    if ext == ".webm":
+        return [f"-c:a{sfx}", "libopus"]
+    if ext in (".mov", ".mkv") and c.startswith("pcm_"):
+        # 无损的声音剪的时候也要重新编码，但 PCM 重新编码不损失
+        return [f"-c:a{sfx}", c if c in PCM_ENC else "pcm_s24le"]
+    if ext == ".wav":
+        return [f"-c:a{sfx}", wav_codec(track)]
+    if ext in AUDIO_CODECS and AUDIO_CODECS[ext]:
+        return [x.replace("-c:a", f"-c:a{sfx}").replace("-q:a", f"-q:a{sfx}") for x in AUDIO_CODECS[ext]]
+    return [f"-c:a{sfx}", "aac", f"-b:a{sfx}", aac_rate(track, channels)]
+
+
+# --copy 时声音原样搬过去，源编码得是这个扩展名装得下的，不然同样会写出装着 AAC 的 wav
+COPY_OK = {".wav": "pcm_", ".mp3": "mp3", ".flac": "flac", ".m4a": ("aac", "alac"), ".aac": "aac",
+           ".opus": "opus", ".ogg": ("vorbis", "opus", "flac")}
+
+
+def downgrade_note(pix_fmt: str, out_bits: int) -> list[str]:
+    """重新编码成 4:2:0 的 H.264/H.265 时，源片在色彩采样、色深、透明通道上丢了什么。"""
+    pf = pix_fmt.lower()
+    if not pf or pf.startswith(("gray", "mono", "pal")):
+        return []
+    m = re.search(r"(\d+)(?:le|be)$", pf)
+    bits = int(m[1][-2:]) if m else 8  # yuv422p10le → 10，p010le → 10，y210le（4:2:2 10 位）→ 10
+    if re.search(r"(?:rgb|bgr)a?(48|64)", pf):
+        bits = 16
+    elif bits not in (9, 10, 12, 14, 16):  # rgb565le 这类
+        bits = 8
+    alpha = "yuva" in pf or "gbrap" in pf or pf.startswith(("rgba", "bgra", "argb", "abgr", "ya"))
+    sub = next((name for keys, name in ((("420", "nv12", "nv21", "p010", "p016"), None), (("422", "y21"), "4:2:2"),
+                                         (("444",), "4:4:4"), (("411",), "4:1:1"), (("440",), "4:4:0"), (("410",), "4:1:0"))
+                if any(k in pf for k in keys)), "RGB")
+    parts = []
+    if sub:
+        parts.append(f"源片色彩采样是 {sub}，输出降成了 4:2:0")
+    if bits > out_bits:
+        parts.append(f"色深从 {bits} 位降到了 {out_bits} 位")
+    if alpha:
+        parts.append("透明通道也丢了")
+    return ["；".join(parts) + "。剪完还要调色的话，建议先调色再剪。"] if parts else []
+
+
+def fmt_ts(sec: float) -> str:
+    m, s = divmod(max(0.0, sec), 60.0)
+    h, m = divmod(int(m), 60)
+    return f"{h:02d}:{m:02d}:{s:04.1f}" if h else f"{m:02d}:{s:04.1f}"
+
+
+def parse_fps(raw: str) -> float:
+    if not raw or raw == "0/0":
+        return 0.0
+    if "/" in raw:
+        n, d = raw.split("/", 1)
+        return round(float(n) / float(d), 3) if float(d) else 0.0
+    return round(float(raw), 3)
+
+
+def probe_media(path: Path, scenes: bool, scene_thresh: float, silence: bool,
+                noise_db: float = -35.0, min_silence: float = 0.4) -> dict:
+    ffprobe = find_bin("ffprobe")
+    ffmpeg = find_bin("ffmpeg")
+    res = run_cmd([
+        ffprobe, "-v", "quiet", "-print_format", "json",
+        "-show_format", "-show_streams", str(path),
+    ])
+    raw = json.loads(res.stdout)
+    fmt = raw.get("format", {})
+    streams = raw.get("streams", [])
+    # 封面图在文件里也算一条“视频流”，不能当成画面
+    vstream = next((s for s in streams if s.get("codec_type") == "video"
+                    and not (s.get("disposition") or {}).get("attached_pic")), None)
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    subs = [s for s in streams if s.get("codec_type") == "subtitle"]
+    astream = audios[0] if audios else None
+
+    info: dict = {
+        "file": str(path.resolve()),
+        "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
+        "duration_sec": round(float(fmt.get("duration", 0.0)), 3),
+        "duration_fmt": fmt_ts(float(fmt.get("duration", 0.0))),
+        "bitrate_kbps": round(int(fmt.get("bit_rate", 0)) / 1000.0, 1) if fmt.get("bit_rate") else None,
+        "format_name": fmt.get("format_name", ""),
+        "start_time": float(fmt.get("start_time") or 0.0),
+        "video": None,
+        "audio": None,
+    }
+    if vstream:
+        rot = 0
+        for sd in vstream.get("side_data_list") or []:
+            if "rotation" in sd:
+                rot = int(round(float(sd["rotation"])))
+        rot = rot or int((vstream.get("tags") or {}).get("rotate") or 0)
+        w, h = vstream.get("width"), vstream.get("height")
+        info["video"] = {
+            "codec": vstream.get("codec_name"),
+            # 手机竖拍的视频，文件里存的是横的画面加一个旋转标记；这里报播放时实际看到的宽高
+            "width": h if rot % 180 else w,
+            "height": w if rot % 180 else h,
+            "fps": parse_fps(vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or ""),
+            "pix_fmt": vstream.get("pix_fmt"),
+        }
+        if rot % 360:
+            info["video"].update({"rotation": rot, "stored_width": w, "stored_height": h})
+        vstart = float(vstream.get("start_time") or 0.0) - info["start_time"]
+        if vstart > 0.0005:  # 画面比文件开头晚出现（先有声音后有画面）
+            info["video"]["starts_at"] = round(vstart, 3)
+        color = {k: vstream.get(k) for k in ("color_primaries", "color_transfer", "color_space")
+                 if vstream.get(k) and vstream.get(k) != "unknown"}
+        if color:
+            info["video"]["color"] = color
+    if astream:
+        info["audio"] = {
+            "codec": astream.get("codec_name"),
+            "sample_rate": int(astream["sample_rate"]) if astream.get("sample_rate") else None,
+            "channels": astream.get("channels"),
+        }
+    def _int(x):
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return None
+
+    # mkv、webm 和可变码率的音轨常常没有 bit_rate，码率记在标签 BPS 里；都没有就记空
+    info["audio_tracks"] = [{"codec": s.get("codec_name"), "channels": s.get("channels"),
+                             "language": (s.get("tags") or {}).get("language"),
+                             "bit_rate": _int(s.get("bit_rate")) or _int((s.get("tags") or {}).get("BPS"))
+                                         or _int((s.get("tags") or {}).get("BPS-eng")),
+                             "sample_fmt": s.get("sample_fmt"),
+                             "sample_rate": _int(s.get("sample_rate")),
+                             "bits": _int(s.get("bits_per_raw_sample")) or _int(s.get("bits_per_sample")) or None}
+                            for s in audios]
+    info["subtitle_tracks"] = [{"codec": s.get("codec_name"), "language": (s.get("tags") or {}).get("language")} for s in subs]
+
+    long_timeout = max(600, info["duration_sec"] * 2)
+    if scenes and vstream:
+        p = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostats", "-i", str(path), "-an",
+             "-vf", f"select='gt(scene,{scene_thresh})',metadata=print:file=-", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=long_timeout,
+        )
+        cuts = [{"t": round(float(a), 2), "score": round(float(b), 2)}
+                for a, b in re.findall(r"pts_time:([0-9.]+)\s*\n\s*lavfi\.scene_score=([0-9.]+)", p.stdout)]
+        info["scene_thresh"] = scene_thresh
+        info["scene_changes_sec"] = [c["t"] for c in cuts]
+        info["scene_scores"] = cuts  # 分数越高越像硬切；同机位跳剪、同一房间换机位的分数很低
+        info["scene_count"] = len(cuts)
+
+    if silence and astream:
+        p = subprocess.run(
+            [ffmpeg, "-i", str(path), "-vn", "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=long_timeout,
+        )
+        starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", p.stderr)]
+        ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", p.stderr)]
+        segs = []
+        for i, st in enumerate(starts):
+            en = ends[i] if i < len(ends) else info["duration_sec"]
+            segs.append({"start": round(st, 2), "end": round(en, 2), "dur": round(en - st, 2)})
+        info["silence_segments"] = segs
+        info["silence_params"] = {"noise_db": noise_db, "min_sec": min_silence}
+        if not segs:  # 一段都没找到时量一下底噪：带房间底噪的录音，门限低于底噪就什么都抓不到
+            q = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostats", "-i", str(path), "-vn", "-af", "astats=measure_perchannel=none", "-f", "null", "-"],
+                capture_output=True, text=True, timeout=long_timeout,
+            )
+            m = re.search(r"Noise floor dB:\s*(-?[0-9.]+)", q.stderr)
+            info["noise_floor_db"] = round(float(m.group(1)), 1) if m else None
+
+    return info
+
+
+def video_timeline(path: Path, start_time: float) -> tuple[list[float], list[float]]:
+    """画面每一帧出现的时刻（秒，按播放器的算法从 0 起），以及其中关键帧的时刻。"""
+    out = subprocess.run(
+        [find_bin("ffprobe"), "-v", "error", "-select_streams", "V:0",
+         "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, timeout=1800,
+    ).stdout
+    frames, keys = [], []
+    for line in out.splitlines():
+        parts = line.split(",")
+        try:
+            t = float(parts[0]) - start_time
+        except ValueError:
+            continue
+        flags = parts[1] if len(parts) > 1 else ""
+        if "D" in flags:  # 标了“丢弃”的帧播放器不显示
+            continue
+        frames.append(t)
+        if "K" in flags:
+            keys.append(t)
+    return sorted(frames), sorted(keys)
+
+
+TEXT_SUBS = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+SRT_TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})\s*-->\s*(\d+):(\d\d):(\d\d)[,.](\d{1,3})")
+ASS_TIME = re.compile(r"\s*(\d+):(\d\d):(\d\d)\.(\d\d)\s*$")
+
+
+def _clock(sec: float, ass: bool = False) -> str:
+    unit = 100 if ass else 1000
+    n = int(round(sec * unit))
+    h, rem = divmod(n, 3600 * unit)
+    m, rem = divmod(rem, 60 * unit)
+    s, frac = divmod(rem, unit)
+    return f"{h}:{m:02d}:{s:02d}.{frac:02d}" if ass else f"{h:02d}:{m:02d}:{s:02d},{frac:03d}"
+
+
+def retimed_subtitle(src: Path, k: int, as_ass: bool, t0: float, length: float, workdir: Path) -> Path | None:
+    """把源文件的第 k 条文字字幕整条导出来，时间挪到片段的时间轴上，片段以外的部分裁掉。
+
+    让 ffmpeg 自己剪字幕有两个毛病：跨在起点上的那一句，时长不会跟着缩短；
+    起点之前就开始的句子，有时整句都读不到。所以这里自己算。
+    t0 是片段的 0 秒对应源片的哪一秒，length 是片段长度。
+    这一段里一句字幕都没有时返回 None。"""
+    raw = workdir / f"raw{k}.{'ass' if as_ass else 'srt'}"
+    run_cmd([find_bin("ffmpeg"), "-v", "error", "-i", str(src), "-map", f"0:s:{k}", "-y", str(raw)], timeout=1800)
+    text = raw.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    out, n = [], 0
+
+    def fit(a: float, b: float):
+        a, b = max(a - t0, 0.0), min(b - t0, length)
+        return (a, b) if b - a >= 0.02 else None
+
+    if as_ass:
+        for line in text.split("\n"):
+            if line.startswith("Dialogue:"):
+                f = line[len("Dialogue:"):].split(",", 9)
+                ma, mb = (ASS_TIME.match(f[1]), ASS_TIME.match(f[2])) if len(f) > 2 else (None, None)
+                if not ma or not mb:
+                    continue
+                sec = lambda m: int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + int(m[4]) / 100
+                span = fit(sec(ma), sec(mb))
+                if not span:
+                    continue
+                f[1], f[2] = _clock(span[0], True), _clock(span[1], True)
+                line, n = "Dialogue:" + ",".join(f), n + 1
+            out.append(line)
+        body = "\n".join(out) + "\n"
+    else:
+        for block in re.split(r"\n[ \t]*\n", text.strip()):
+            lines = block.split("\n")
+            i = next((i for i, l in enumerate(lines) if SRT_TIME.search(l)), None)
+            if i is None:
+                continue
+            g = SRT_TIME.search(lines[i]).groups()
+            sec = lambda h, m, s, ms: int(h) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")) / 1000
+            span = fit(sec(*g[:4]), sec(*g[4:]))
+            if not span:
+                continue
+            n += 1
+            out.append(f"{n}\n{_clock(span[0])} --> {_clock(span[1])}\n" + "\n".join(lines[i + 1:]))
+        body = "\n\n".join(out) + "\n"
+    if n == 0:
+        return None
+    dst = workdir / f"sub{k}{raw.suffix}"
+    dst.write_text(body, encoding="utf-8")
+    return dst
+
+
+def count_frames(path: Path) -> int:
+    out = run_cmd([find_bin("ffprobe"), "-v", "error", "-select_streams", "V:0", "-count_packets",
+                   "-show_entries", "stream=nb_read_packets", "-of", "json", str(path)]).stdout
+    streams = json.loads(out).get("streams") or [{}]
+    return int(streams[0].get("nb_read_packets") or 0)
+
+
+def make_contact_sheets(
+    video: Path,
+    out_dir: Path,
+    cols: int,
+    rows: int,
+    interval: float | None,
+    count: int | None,
+    use_scenes: bool,
+    scene_thresh: float,
+    sheet_width: int,
+) -> dict:
+    ffmpeg = find_bin("ffmpeg")
+    meta = probe_media(video, scenes=use_scenes, scene_thresh=scene_thresh, silence=False)
+    dur = meta["duration_sec"]
+    if dur <= 0:
+        raise RuntimeError(f"Video duration is 0 or unreadable: {video}")
+
+    timestamps: list[float] = []
+    if use_scenes:
+        timestamps = [0.0] + [t for t in meta.get("scene_changes_sec", []) if 0.0 < t < dur]
+        # Cap overly noisy scene lists
+        if count and len(timestamps) > count:
+            step = len(timestamps) / count
+            timestamps = [timestamps[int(i * step)] for i in range(count)]
+    elif interval:
+        t = 0.0
+        while t < dur:
+            timestamps.append(round(t, 2))
+            t += interval
+    else:
+        n = count or (cols * rows)
+        if n == 1:
+            timestamps = [round(dur / 2.0, 2)]
+        else:
+            step = dur / n
+            timestamps = [round(min(dur - 0.05, i * step + step * 0.2), 2) for i in range(n)]
+
+    if not timestamps:
+        timestamps = [0.0]
+    vinfo = meta.get("video")
+    if not vinfo:
+        raise RuntimeError(f"这个文件里没有画面，做不了总览图：{video}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tile_w = sheet_width // cols
+    aspect = (vinfo["height"] or 9) / (vinfo["width"] or 16)
+    # 向上取整到偶数：四舍五入的话，缩放后的画面可能比格子高 1 像素，pad 会报错，竖屏片一帧都抽不出来
+    tile_h = max(60, 2 * math.ceil(tile_w * aspect / 2))
+    per_sheet = cols * rows
+    sheets_out: list[dict] = []
+
+    font = ImageFont.load_default()
+    with tempfile.TemporaryDirectory(prefix="vkit_") as td:
+        td_path = Path(td)
+        frame_files: list[tuple[float, Path]] = []
+        failed: list[str] = []
+        for idx, ts in enumerate(timestamps):
+            fp = td_path / f"f_{idx:04d}.jpg"
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-v", "error", "-ss", f"{ts:.3f}", "-i", str(video),
+                    "-frames:v", "1", "-vf", f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2",
+                    "-q:v", "3", "-y", str(fp),
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode == 0 and fp.exists():
+                frame_files.append((ts, fp))
+            else:
+                err = (proc.stderr.strip().splitlines() or ["这个时刻没有画面"])[-1]
+                failed.append(f"{fmt_ts(ts)}：{re.sub(r'^\[[^]]*\]\s*', '', err)}")
+        if not frame_files:
+            raise RuntimeError(f"一帧都没抽出来。ffmpeg 的报错：{failed[0]}")
+
+        total_sheets = math.ceil(len(frame_files) / per_sheet)
+        stem = video.stem
+        for s_idx in range(total_sheets):
+            batch = frame_files[s_idx * per_sheet : (s_idx + 1) * per_sheet]
+            actual_rows = math.ceil(len(batch) / cols)
+            canvas = Image.new("RGB", (cols * tile_w, actual_rows * tile_h), (18, 18, 18))
+            draw = ImageDraw.Draw(canvas)
+            batch_ts = []
+            for i, (ts, fp) in enumerate(batch):
+                r, c = divmod(i, cols)
+                x, y = c * tile_w, r * tile_h
+                with Image.open(fp) as im:
+                    canvas.paste(im.convert("RGB"), (x, y))
+                label = f"#{s_idx * per_sheet + i + 1} {fmt_ts(ts)}"
+                # Draw high-contrast timestamp badge
+                bbox = draw.textbbox((0, 0), label, font=font)
+                tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+                draw.rectangle([x + 6, y + 6, x + 14 + tw, y + 12 + th], fill=(0, 0, 0))
+                draw.text((x + 10, y + 8), label, fill=(255, 255, 0), font=font)
+                batch_ts.append(ts)
+
+            out_file = out_dir / f"{stem}_sheet_{s_idx + 1:02d}.jpg"
+            canvas.save(out_file, quality=88)
+            sheets_out.append({
+                "path": str(out_file.resolve()),
+                "frames": len(batch),
+                "start_ts": fmt_ts(batch_ts[0]),
+                "end_ts": fmt_ts(batch_ts[-1]),
+                "timestamps_sec": batch_ts,
+            })
+
+    return {
+        "video": str(video.resolve()),
+        "duration_sec": dur,
+        "total_frames": len(timestamps),
+        "sheets": sheets_out,
+        "failed_frames": failed,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Deterministic video/media toolkit")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_probe = sub.add_parser("probe", help="Inspect video/audio metadata, scenes, silence")
+    p_probe.add_argument("input", type=Path)
+    p_probe.add_argument("--scenes", action="store_true")
+    p_probe.add_argument("--scene-thresh", type=float, default=0.1,
+                         help="场景变化分数的门槛（默认 0.1）。0.3 只抓得到差别很大的硬切，同机位跳剪会漏")
+    p_probe.add_argument("--silence", action="store_true")
+    p_probe.add_argument("--noise", type=float, default=-35.0, help="低于多少 dB 算静音（默认 -35）；录音有底噪时要调高")
+    p_probe.add_argument("--min-silence", type=float, default=0.4, help="静音至少多少秒才算（默认 0.4）；找字词之间的停顿用 0.06 到 0.15")
+    p_probe.add_argument("--json", action="store_true")
+
+    p_sheet = sub.add_parser("sheet", help="Generate labeled contact sheets to replace dozens of single-frame Reads")
+    p_sheet.add_argument("input", type=Path)
+    p_sheet.add_argument("-o", "--out-dir", type=Path, default=Path(tempfile.gettempdir()) / "vkit_sheets")
+    p_sheet.add_argument("--cols", type=int, default=4)
+    p_sheet.add_argument("--rows", type=int, default=4)
+    p_sheet.add_argument("--interval", type=float, default=None, help="Extract 1 frame every N seconds")
+    p_sheet.add_argument("--count", type=int, default=None, help="Target total frames (default cols*rows)")
+    p_sheet.add_argument("--scenes", action="store_true", help="Extract frames at scene cuts")
+    p_sheet.add_argument("--scene-thresh", type=float, default=0.1)
+    p_sheet.add_argument("--width", type=int, default=1920, help="Sheet pixel width (default 1920)")
+    p_sheet.add_argument("--json", action="store_true")
+
+    p_cut = sub.add_parser("cut", help="Cut video/audio segment")
+    p_cut.add_argument("input", type=Path)
+    p_cut.add_argument("--start", required=True, help="Start time (e.g. 00:05 or 12.5)")
+    p_cut.add_argument("--end", help="End time")
+    p_cut.add_argument("--duration", help="Duration in seconds or HH:MM:SS")
+    p_cut.add_argument("-o", "--output", type=Path, required=True)
+    p_cut.add_argument("--copy", action="store_true",
+                       help="不重新编码，直接拷贝（快、无损）。起点只能落在关键帧上，结尾会多带几帧，剪出的片段不适合再拼接")
+    p_cut.add_argument("--reencode", action="store_true", help="现在默认就是重新编码、帧准确，这个参数留着只为兼容旧写法")
+
+    p_audio = sub.add_parser("audio", help="Extract audio (default WAV/MP3/M4A by extension)")
+    p_audio.add_argument("input", type=Path)
+    p_audio.add_argument("-o", "--output", type=Path, required=True)
+    p_audio.add_argument("--sr", type=int, default=None, help="Sample rate (e.g. 16000 for ASR)")
+    p_audio.add_argument("--mono", action="store_true", help="Downmix to 1 channel")
+    p_audio.add_argument("--track", type=int, default=1, help="源文件有多条音轨时取第几条（默认 1）")
+
+    args = ap.parse_args()
+    # 被 kill、关掉终端时也走 Ctrl-C 那条路：subprocess.run 会顺手杀掉 ffmpeg，finally 会清掉临时文件；
+    # 不处理的话 vkit 自己退了，ffmpeg 还在后台接着写。用 nohup 等方式有意忽略的信号照旧忽略
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(s) != signal.SIG_IGN:
+            signal.signal(s, signal.default_int_handler)
+    if not args.input.exists():
+        print(f"Input not found: {args.input}", file=sys.stderr)
+        return 1
+
+    try:
+        if args.cmd == "probe":
+            res = probe_media(args.input, args.scenes, args.scene_thresh, args.silence, args.noise, args.min_silence)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                v = res["video"] or {}
+                a = res["audio"] or {}
+                print(f"{Path(res['file']).name} | {res['duration_fmt']} ({res['duration_sec']}s) | {res['size_mb']} MB")
+                if v:
+                    print(f"  video: {v['codec']} {v['width']}x{v['height']} @ {v['fps']}fps"
+                          + (f"（文件里存的是 {v['stored_width']}x{v['stored_height']}，带 {abs(v['rotation'])}° 旋转标记；"
+                             f"这里报的是播放时实际看到的宽高）" if v.get("rotation") else ""))
+                if a:
+                    print(f"  audio: {a['codec']} {a['sample_rate']}Hz {a['channels']}ch")
+                if len(res["audio_tracks"]) > 1:
+                    print(f"  共 {len(res['audio_tracks'])} 条音轨: "
+                          + ", ".join(f"第{i + 1}条 {x['codec']} {x['channels']}ch {x['language'] or ''}".strip()
+                                      for i, x in enumerate(res["audio_tracks"])))
+                if res["subtitle_tracks"]:
+                    print(f"  字幕 {len(res['subtitle_tracks'])} 条: "
+                          + ", ".join(f"{x['codec']} {x['language'] or ''}".strip() for x in res["subtitle_tracks"]))
+                if "scene_count" in res:
+                    cuts = res["scene_scores"]
+                    print(f"  scenes ({len(cuts)} 个，门槛 {res['scene_thresh']}；写成 秒(变化分数)，分数越高越像硬切): "
+                          + ", ".join(f"{c['t']}({c['score']})" for c in cuts[:80])
+                          + (f" …只列了前 80 个，全部用 --json 看" if len(cuts) > 80 else ""))
+                if "silence_segments" in res:
+                    segs, sp = res["silence_segments"], res["silence_params"]
+                    print(f"  silences ({len(segs)} 段，低于 {sp['noise_db']}dB 且不短于 {sp['min_sec']}s): "
+                          + ", ".join(f"{s['start']}-{s['end']}" for s in segs[:80])
+                          + (f" …只列了前 80 段，全部用 --json 看" if len(segs) > 80 else ""))
+                    if not segs:
+                        print(f"    一段都没找到。这段音频的底噪约 {res.get('noise_floor_db')} dB；门限比底噪低就什么都抓不到，"
+                              f"把 --noise 调到比底噪高几 dB，或把 --min-silence 调小再试")
+            return 0
+
+        if args.cmd == "sheet":
+            res = make_contact_sheets(
+                args.input, args.out_dir, args.cols, args.rows,
+                args.interval, args.count, args.scenes, args.scene_thresh, args.width,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"Generated {len(res['sheets'])} contact sheet(s) from {res['total_frames']} frames:")
+                for s in res["sheets"]:
+                    print(f"  {s['path']} ({s['frames']} frames, {s['start_ts']}..{s['end_ts']})")
+            if res["failed_frames"]:
+                print(f"注意：{len(res['failed_frames'])} 帧没抽出来，总览图里缺这几格：" + "；".join(res["failed_frames"][:5]),
+                      file=sys.stderr)
+            return 0
+
+        ffmpeg = find_bin("ffmpeg")
+        if args.cmd == "cut":
+            if not args.end and not args.duration:
+                print("Must specify --end or --duration", file=sys.stderr)
+                return 2
+            if args.end and args.duration:
+                print("--end and --duration are mutually exclusive", file=sys.stderr)
+                return 2
+            if args.copy and args.reencode:
+                print("--copy 和 --reencode 只能选一个", file=sys.stderr)
+                return 2
+            guard_output(args.input, args.output)
+            meta = probe_media(args.input, False, 0.3, False)
+            total, start = meta["duration_sec"], to_sec(args.start)
+            end = start + to_sec(args.duration) if args.duration else to_sec(args.end)
+            if start < 0 or end <= start:
+                raise RuntimeError("结束时间要在起点之后，时长要大于 0")
+            if total and start >= total:
+                raise RuntimeError(f"起点 {start:g} 秒超出了片长 {total:g} 秒")
+            span = end - start
+            ext = args.output.suffix.lower()
+            audio_only = ext in AUDIO_CODECS
+            v = None if audio_only else meta["video"]
+            fmt_name = meta["format_name"]
+            # mp4/mov、mkv/webm、wav 这几类能准确跳到指定时刻；ts、mp3 之类跳转不准，落点可能在目标之后
+            exact_seek = any(k in fmt_name for k in ("mp4", "matroska", "wav"))
+            subs = meta["subtitle_tracks"] if v else []
+            sub_codecs = {s["codec"] for s in subs}
+            notes: list[str] = []
+
+            if audio_only:
+                maps = ["-vn", "-map", "0:a:0"]
+                if len(meta["audio_tracks"]) > 1:
+                    notes.append(f"源文件有 {len(meta['audio_tracks'])} 条音轨，这里取的是第 1 条。")
+            else:
+                maps = ["-map", "0:V:0?", "-map", "0:a?"]  # 所有音轨都带上；不写的话 ffmpeg 只留一条
+
+            n_expect = None
+            T, K = video_timeline(args.input, meta["start_time"]) if v else ([], [])
+            frame = (T[-1] - T[0]) / (len(T) - 1) if len(T) > 1 else 0.04
+            pre = 0.0
+            if args.copy:
+                sub_t0, sub_len = start, span
+                if audio_only:
+                    c = (meta["audio"] or {}).get("codec") or "（没有声音）"
+                    if not c.startswith(COPY_OK[ext]):
+                        raise RuntimeError(f"源文件的声音是 {c} 编码，不重新编码装不进 {ext}；去掉 --copy 再剪")
+
+                def build(tmp: Path, with_subs: bool = True) -> list[str]:
+                    # -to 要和 -ss 一起放在 -i 前面才是“源片里的结束时间”；放在后面会被当成输出时长
+                    # -c copy 要写在字幕的编码选项前面：同一条流有多个选项时后写的生效
+                    return ([ffmpeg, "-v", "error", "-ss", f"{start:.6f}", "-to", f"{end:.6f}", "-i", str(args.input)]
+                            + (sub_inputs if with_subs else []) + maps + ["-c", "copy"]
+                            + (sub_opts if with_subs else []) + ["-y", str(tmp)])
+                if v:
+                    notes.append("没有重新编码：起止可能和要求差几帧到一两秒，拿去拼接时开头可能多出一截；"
+                                 "要帧准确、或剪完还要拼接，去掉 --copy。")
+            else:
+                ss, out_dur = start, span
+                if T and (start >= T[-1] + frame - 0.0005 or end <= T[0] + 0.0005):
+                    where = f"画面只在源片 {T[0]:.2f}–{T[-1] + frame:.2f} 秒"
+                    if not meta["audio_tracks"]:
+                        raise RuntimeError(f"要剪的这一段里没有画面（{where}），源文件也没有声音")
+                    notes.append(f"要剪的这一段里没有画面（{where}），按只有声音剪，输出里没有画面。")
+                    v, maps = None, ["-map", "0:a?"]
+                elif T:
+                    a = max(0, bisect.bisect_right(T, start + 0.0005) - 1)  # 起点时刻屏幕上的那一帧
+                    b = len(T) if end >= T[-1] + frame - 0.0005 else bisect.bisect_right(T, end + 0.0005) - 1
+                    b = max(b, a + 1)  # 结束时刻屏幕上的那一帧不含；至少留一帧
+                    if start >= T[0]:
+                        # 从这一帧开始前 1 毫秒起：第一帧正好是它，前面不会多出一帧重复画面
+                        ss = max(0.0, T[a] - 0.001)
+                    elif T[0] - start > frame:  # mkv、ts 的画面本来就常比声音晚二十几毫秒，不到一帧不提
+                        notes.append(f"源片的画面从 {T[0]:.2f} 秒才开始，片段开头 {T[0] - start:.2f} 秒只有声音。")
+                    out_dur = (T[b] - 0.001 - ss) if b < len(T) else (max(end, T[-1] + frame) - ss)
+                    n_expect = b - a
+                # 跳转不准的格式：先跳到早 30 秒的地方，再解码着丢掉这 30 秒，落点才准；纯音频干脆从头解码
+                pre = 0.0 if exact_seek else (ss if not meta["video"] else min(ss, 30.0))
+                if start < (T[0] if T else (meta["video"] or {}).get("starts_at", 0.0)):
+                    # 起点在画面出现之前：ffmpeg 按画面跳转，会直接落到第一帧画面附近，之前的声音就丢了；只要声音时也一样
+                    pre = ss
+                if audio_only:
+                    codec = audio_codec(ext, (meta["audio_tracks"] or [{}])[0])
+                else:
+                    # 每条音轨分别定编码和码率；maps 用的是 0:a?，输出里音轨的顺序和源文件一样
+                    acodec = [x for k, t in enumerate(meta["audio_tracks"]) for x in audio_codec(ext, t, k)]
+                    if not v:
+                        codec = acodec
+                    elif ext == ".webm":
+                        codec = ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-row-mt", "1", "-cpu-used", "4"] + acodec
+                    elif re.search(r"p1[026]|1[026][lb]e", v.get("pix_fmt") or ""):
+                        # 10 位色深（手机 HDR 等）用 H.265 保持 10 位；压成 H.264 的 10 位，QuickTime 和多数手机放不了
+                        codec = ["-c:v", "libx265", "-crf", "18", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
+                                 "-x265-params", "log-level=error"]
+                        c = v.get("color") or {}
+                        for opt, key in (("-color_primaries", "color_primaries"), ("-color_trc", "color_transfer"),
+                                         ("-colorspace", "color_space")):
+                            if c.get(key):
+                                codec += [opt, c[key]]
+                        codec += acodec
+                        notes += downgrade_note(v.get("pix_fmt") or "", 10)
+                    else:
+                        # 固定成 yuv420p：源片是 4:2:2/4:4:4 时照原样编码出来的 H.264 很多播放器不认
+                        codec = ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"] + acodec
+                        notes += downgrade_note(v.get("pix_fmt") or "", 8)
+                    if v:
+                        codec = ["-fps_mode", "vfr"] + codec  # 源片有几帧就出几帧，不补帧也不丢帧
+
+                sub_t0, sub_len = ss, out_dur
+
+                def build(tmp: Path, with_subs: bool = True) -> list[str]:
+                    cmd = [ffmpeg, "-v", "error"]
+                    if ss - pre > 0:
+                        cmd += ["-ss", f"{ss - pre:.6f}"]
+                    cmd += ["-i", str(args.input)] + (sub_inputs if with_subs else [])
+                    if pre > 0:
+                        # 预读的那一段用滤镜丢掉，不用输出端的 -ss：后者对另接进来的字幕不生效，字幕会整体晚 pre 秒
+                        if v:
+                            cmd += ["-vf", f"trim=start={pre:.6f},setpts=PTS-{pre:.6f}/TB"]
+                        if meta["audio_tracks"]:
+                            cmd += ["-af", f"atrim=start={pre:.6f},asetpts=PTS-{pre:.6f}/TB"]
+                    return (cmd + ["-t", f"{out_dur:.6f}"] + maps + (sub_opts if with_subs else [])
+                            + codec + ["-y", str(tmp)])
+
+            # 字幕：文字字幕自己重排时间后当作额外的输入接进去；图形字幕（DVD、蓝光那种）没法改时间，只有 mkv 能原样带上
+            sub_inputs: list[str] = []
+            sub_opts: list[str] = []
+            box = {".mp4": "mp4", ".mov": "mp4", ".m4v": "mp4", ".mkv": "mkv", ".webm": "webm"}.get(ext)
+            workdir = Path(tempfile.mkdtemp(prefix="vkit_sub_")) if subs else None
+            got = {}
+
+            def check(tmp: Path) -> None:
+                got["dur"] = probe_media(tmp, False, 0.3, False)["duration_sec"]
+                if got["dur"] <= 0:
+                    raise RuntimeError("剪出来的文件是空的，没有保存")
+                if v:
+                    got["frames"] = count_frames(tmp)
+                    if got["frames"] == 0:
+                        raise RuntimeError("剪出来的文件里没有画面，没有保存")
+
+            timeout = max(900, span * (4 if args.copy else 30) + 600)
+            try:
+                kept = dropped = bitmap = bitmap_pre = 0
+                for k, s in enumerate(subs):
+                    if s["codec"] in TEXT_SUBS and box:
+                        f = retimed_subtitle(args.input, k, s["codec"] in ("ass", "ssa") and box == "mkv",
+                                             sub_t0, sub_len, workdir)
+                        if not f:  # 这一段里没有这条字幕的内容
+                            continue
+                        sub_inputs += ["-i", str(f)]
+                        enc = {"mp4": "mov_text", "webm": "webvtt"}.get(box) or ("ass" if f.suffix == ".ass" else "srt")
+                        sub_opts += ["-map", f"{len(sub_inputs) // 2}:0", f"-c:s:{kept}", enc]
+                    elif box == "mkv" and pre:
+                        # 预读的那一截靠滤镜丢掉，原样拷贝的字幕不经过滤镜，时间会整体错开
+                        bitmap_pre += 1
+                        continue
+                    elif box == "mkv":
+                        # 重新编码时不要起点之前的字幕包：它们时间是负的，mkv 会把整个片段往后推，开头多出一段空白
+                        sub_opts += ["-map", f"0:s:{k}", f"-c:s:{kept}", "copy"] + (
+                            [] if args.copy else [f"-copypriorss:s:{kept}", "0"])
+                        bitmap += 1
+                    else:
+                        dropped += 1
+                        continue
+                    if s["language"]:
+                        sub_opts += [f"-metadata:s:s:{kept}", f"language={s['language']}"]
+                    kept += 1
+                if dropped:
+                    notes.append(f"源文件有 {dropped} 条字幕装不进 {ext} 这种格式，没有带上。")
+                if bitmap:
+                    notes.append(f"有 {bitmap} 条图形字幕原样带上了；这种字幕改不了时间，"
+                                 + ("跨在起点上的那一句显示时长可能偏长。" if args.copy else "跨在起点上的那一句没有带上。"))
+                if bitmap_pre:
+                    notes.append(f"这种格式的源片要从起点前面解码再丢掉一截，图形字幕没法跟着挪时间，{bitmap_pre} 条图形字幕没有带上。")
+                try:
+                    run_to(args.output, build, timeout=timeout, check=check)
+                except RuntimeError:
+                    if not sub_opts:
+                        raise
+                    run_to(args.output, lambda tmp: build(tmp, False), timeout=timeout, check=check)
+                    notes.append("带字幕输出失败，这次输出里没有字幕。")
+            finally:
+                if workdir:
+                    shutil.rmtree(workdir, ignore_errors=True)
+            msg = f"Wrote {args.output}"
+            if n_expect is not None and "frames" in got:
+                msg += f"（{got['frames']} 帧）"
+                if got["frames"] != n_expect:
+                    notes.append(f"按源片这一段应该是 {n_expect} 帧，剪出来是 {got['frames']} 帧，用之前核对一下首尾。")
+            if total and end > total + (frame if v else 0.05):
+                # 起点超出片长会直接报错；终点超出时照常剪到片尾，但要说出来，输出时长用实测的
+                notes.append(f"要求剪到 {end:g} 秒，片长只有 {total:g} 秒，实际剪到片尾，输出 {got.get('dur', 0):.1f} 秒。")
+            print(msg)
+            for n in notes:
+                print("注意：" + n)
+            return 0
+
+        if args.cmd == "audio":
+            guard_output(args.input, args.output)
+            src = probe_media(args.input, False, 0.3, False)
+            tracks = src["audio_tracks"]
+            if not tracks:
+                raise RuntimeError("这个文件里没有音轨")
+            if not 1 <= args.track <= len(tracks):
+                raise RuntimeError(f"--track {args.track} 超出范围，这个文件有 {len(tracks)} 条音轨")
+            ext = args.output.suffix.lower()
+
+            def build(tmp: Path) -> list[str]:
+                cmd = [ffmpeg, "-v", "error", "-i", str(args.input), "-vn", "-map", f"0:a:{args.track - 1}"]
+                if args.sr:
+                    cmd += ["-ar", str(args.sr)]
+                if args.mono:
+                    cmd += ["-ac", "1"]
+                if ext in AUDIO_CODECS:  # 别的扩展名照旧交给 ffmpeg 按扩展名选
+                    cmd += audio_codec(ext, tracks[args.track - 1], channels=1 if args.mono else None)
+                return cmd + ["-y", str(tmp)]
+
+            run_to(args.output, build, timeout=max(600, src["duration_sec"]))
+            print(f"Wrote {args.output}")
+            if len(tracks) > 1:
+                print(f"注意：源文件有 {len(tracks)} 条音轨，这里取的是第 {args.track} 条"
+                      f"（{tracks[args.track - 1]['language'] or '没标语言'}）；要别的用 --track N。")
+            return 0
+
+    except KeyboardInterrupt:
+        print("被中断：已停掉 ffmpeg、清掉临时文件，已有的输出文件没动", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

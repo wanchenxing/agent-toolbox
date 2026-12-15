@@ -1,0 +1,14 @@
+# Core media & document dependencies (install only what your chosen tools need)
+# sess: stdlib only for Claude Code & Antigravity; zstandard needed for Codex .jsonl.zst archives
+zstandard>=0.22.0
+
+# peek / vkit / dkit image & document processing
+Pillow>=10.0.0
+numpy>=1.24.0
+PyMuPDF>=1.24.0
+
+# peek Office & encoding helpers (optional)
+openpyxl>=3.1.0
+xlrd>=2.0.1
+python-pptx>=0.6.23
+charset-normalizer>=3.3.0

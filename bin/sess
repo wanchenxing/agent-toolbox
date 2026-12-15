@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""sess — 翻 Claude Code、Antigravity 和 Codex 的本地会话记录（只读）。
+
+  sess list [-d 天数=7 | -a] [-k 关键词]  最近的会话：时间、来源、id、标题、目录、第一句话
+  sess grep 正则 [-d 天数=30 | -a] [-r user|ai|tool|all] [-n 条数=40] [-w 片段宽=160] [-i] [--sub]
+                                       -r 默认 user+ai；tool 搜命令和命令输出
+                                       默认不含子代理的对话，--sub 把它们也搜进来
+  sess show ID [-r user|ai|all] [--tools] [--tail N] [-w 每段最多字数] [-g 正则 [-C 条数=2] [-i]]
+                                       导出一场对话的正文；ID 写前几位即可，子代理的 ID 也行
+                                       -g 只看命中的条目和前后各 -C 条
+  -a 不限时间。三个子命令都能加 -s claude|anti 只看一边，默认同时扫 Claude 和 Antigravity。
+  -s codex 查 Codex 归档记录（默认不限时间，加 -d 才限）。首次需先运行 sess codex-build，
+  把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存；Codex 内部的安全审批子代理不收录。
+"""
+import argparse, datetime, glob, io, json, os, re, shlex, sqlite3, sys, time
+from collections import Counter
+
+ROOT = os.path.expanduser(os.environ.get('SESS_CLAUDE_ROOT', '~/.claude/projects'))
+ANTI = os.path.expanduser(os.environ.get('SESS_ANTI_ROOT', '~/.gemini/antigravity'))
+CODEX = os.path.expanduser(os.environ.get('SESS_CODEX_ROOT', '~/.codex'))
+CODEX_CACHE = os.path.expanduser(os.environ.get('SESS_CODEX_CACHE', '~/.cache/sess/codex.jsonl'))
+SRC_NAME = {'claude': 'Claude', 'anti': 'Antigravity', 'codex': 'Codex'}
+SYS_TAGS = r'system-reminder|task-notification|command-[a-z]+|local-command-[a-z]+|scheduled-task|bash-[a-z]+|side-sessions-event|ci-monitor-event|agent-message|cross-session-message'
+SYS_BLOCK = re.compile(rf'<({SYS_TAGS})\b[^>]*>.*?</\1>\s*', re.S)
+SLASH = re.compile(r'<command-name>\s*(.*?)\s*</command-name>.*?<command-args>\s*(.*?)\s*</command-args>', re.S)
+NOT_USER = re.compile(rf'<({SYS_TAGS})\b|This session is being continued|Another Claude session sent a message:|\[SYSTEM NOTIFICATION|\[Request interrupted by user|The app was quit while you were working|(Background|Task) \(from the session that started this one\)')
+KEEP = (b'"type":"user"', b'"type":"assistant"', b'"type":"custom-title"', b'"queued_command"')
+COORD_HEAD, COORD_TAIL = 'The coordinator sent a message while you were working:', 'Address this before completing your current task.'
+# Antigravity 发给子对话的消息：消息头只认开头一次，后面全是正文（正文里可能再出现这些标记，超长的还会被截掉结尾标签）
+MSG = re.compile(r'[^\[]*?<SYSTEM_MESSAGE>\s*\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=', re.S)
+# 条目角色：发给 / 收到 带对方 ID，写成 sent:xxxx、recv:xxxx
+LABEL = {'user': '用户', 'brief': '任务书', 'followup': '追加指令', 'report': '汇报', 'call': '命令', 'result': '输出'}
+AI_SIDE = {'claude', 'report', 'sent'}
+
+
+def text_of(c):
+    if isinstance(c, str):
+        return c
+    return '\n'.join(b.get('text', '') for b in c or [] if isinstance(b, dict) and b.get('type') == 'text')
+
+
+def user_said(c):
+    """从一条 user 记录里取出用户自己打的字。
+    系统提醒常和用户的话写在同一条里（各占一块，或提醒在前、话在后），所以按块去掉提醒，剩下的才是用户说的；
+    斜杠命令后面跟的话（/技能名 一段话）也算。"""
+    parts = []
+    for s in ([c] if isinstance(c, str) else [b.get('text', '') for b in c or [] if isinstance(b, dict) and b.get('type') == 'text']):
+        m = s.lstrip().startswith('<command-') and SLASH.search(s)  # 续接摘要里也会转述斜杠命令，只认开头就是命令标签的块
+        if m and m.group(2):
+            parts.append(f'{m.group(1)} {m.group(2)}')
+        s = SYS_BLOCK.sub('', s).strip()
+        if s and not NOT_USER.match(s):  # 引用回复（<!-- reply -->）和粘贴内容（<pasted_content>）是用户自己发的，要留
+            parts.append(s)
+    return '\n'.join(parts)
+
+
+def clip(s, n):
+    s = ' '.join(s.split())
+    return s if len(s) <= n else s[:n] + '…'
+
+
+def local(ts):
+    try:
+        return datetime.datetime.fromisoformat(ts.replace('Z', '+00:00')).astimezone()
+    except (ValueError, AttributeError):
+        return None
+
+
+_anti_meta = None
+
+
+def anti_meta():
+    """Antigravity 的会话列表库：{id: (标题, 是否子代理对话, 父会话 id, 子代理名)}。读不到就当没有标题。"""
+    global _anti_meta
+    if _anti_meta is None:
+        _anti_meta = {}
+        try:
+            db = sqlite3.connect(f'file:{ANTI}/conversation_summaries.db?mode=ro', uri=True, timeout=2)
+            for cid, title, depth, parent, name in db.execute('select conversation_id, title, nesting_depth, parent_conversation_id, agent_name from conversation_summaries'):
+                _anti_meta[cid] = (title, depth > 0, parent, name or '')
+            db.close()
+        except sqlite3.Error:
+            pass
+    return _anti_meta
+
+
+def anti_id(f):
+    return f.split('/brain/')[1].split('/')[0]
+
+
+def am(f):
+    return anti_meta().get(anti_id(f), ('', False, None, ''))
+
+
+def own_id(f, src):
+    """会话或子代理自己的 ID，sess show 认的就是它。"""
+    if src == 'codex':
+        return f[6:]
+    return anti_id(f) if src == 'anti' else os.path.basename(f)[6:-6] if is_sub(f, src) else os.path.basename(f)[:-6]
+
+
+def short(i, src):
+    """显示用的短 ID。Codex 的 ID 开头按毫秒时间编，同一分钟派出的子代理前 8 位常常相同，要多取几位。"""
+    return i[:13] if src == 'codex' else i[:8]
+
+
+def sid(f, src):
+    if is_sub(f, src):
+        parent = am(f)[2] if src == 'anti' else cx(f)['parent'] if src == 'codex' else f.split('/')[-3]
+        return f"{short(parent, src)} 的子代理 {short(own_id(f, src), src)}"
+    return own_id(f, src)
+
+
+def is_sub(f, src):
+    if src == 'codex':
+        return cx(f)['sub']
+    return am(f)[1] if src == 'anti' else '/subagents/' in f
+
+
+def claude_subs(prefix=''):
+    """Claude 的子代理记录。分叉会话会把子代理记录原样复制一份（不带 .meta.json），
+    同一个子代理只留一份：优先带 .meta.json 的原件，整组都没有就留最新的。"""
+    best = {}
+    for f in glob.glob(f'{ROOT}/*/*/subagents/agent-{prefix}*.jsonl'):
+        k, rank = os.path.basename(f), (os.path.exists(f[:-6] + '.meta.json'), os.path.getmtime(f))
+        if k not in best or rank > best[k][0]:
+            best[k] = (rank, f)
+    return [f for _, f in best.values()]
+
+
+def sub_meta(f):
+    try:
+        with open(f[:-6] + '.meta.json', encoding='utf-8') as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def anti_files(prefix='', sub=False):
+    out = []
+    for d in glob.glob(f'{ANTI}/brain/{prefix}*/.system_generated/logs'):
+        f = next((p for p in (d + '/transcript_full.jsonl', d + '/transcript.jsonl') if os.path.exists(p)), None)
+        if f and (sub or not is_sub(f, 'anti')):
+            out.append(f)
+    return out
+
+
+WRAP = re.compile(r'\s*<([\w\-]+)\b[^>]*>.*?</\1>\s*', re.S)
+
+
+def codex_user(t):
+    """Codex 写进用户消息的一块文字里，用户自己说的话。环境信息、AGENTS.md、技能全文、自动化任务、截图这些都是 Codex 插进来的。"""
+    t = t.strip()
+    if t.startswith('<send_user_message_question_reply>'):  # 用户回答 AI 的提问
+        try:
+            items = json.loads(t.split('>', 1)[1].rsplit('</', 1)[0])
+            return '\n'.join(f"（回答提问“{x.get('question', '')}”）{x.get('answer', '')}" for x in items)
+        except (ValueError, AttributeError):
+            return ''
+    m = re.search(r'^## My request[^:\n]*:\s*', t, re.M)  # 带附件或浏览器页面时，用户的话写在这行后面
+    if m:
+        return t[m.end():].strip()
+    while (m := WRAP.match(t)):
+        t = t[m.end():]
+    return '' if t.startswith(('<', 'data:image', '# AGENTS.md')) else t.strip()
+
+
+def codex_read(path, tools=False):
+    """读一个 Codex 记录文件，返回 (会话信息, [(角色, 时间, 文字)])；Codex 内部的安全审批子代理返回 (None, [])。
+    子代理的记录开头复制了一段主会话的历史，按序号从 subagent_history_start_ordinal 起算才是它自己的。"""
+    import zstandard
+    meta, rows, start, me, boss = None, [], 0, '/root', None
+    with open(path, 'rb') as fh:
+        for raw in io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(fh), encoding='utf-8', errors='replace'):
+            if meta is None:
+                if '"session_meta"' not in raw:
+                    continue
+                p = json.loads(raw)['payload']
+                src = p.get('source')
+                sub = (src or {}).get('subagent') if isinstance(src, dict) else None
+                if isinstance(sub, dict) and 'other' in sub:
+                    return None, []
+                me = p.get('agent_path') or '/root'
+                boss = me.rsplit('/', 1)[0] or '/root' if sub else None
+                start = p.get('subagent_history_start_ordinal') or 0
+                meta = {'id': p.get('id'), 'path': path, 'sub': bool(sub), 'parent': p.get('parent_thread_id') or '',
+                        'nick': p.get('agent_nickname') or '', 'task': me.rsplit('/', 1)[-1] if sub else '', 'cwd': p.get('cwd') or ''}
+                continue
+            if '"response_item"' not in raw:
+                continue
+            o = json.loads(raw)
+            if (o.get('ordinal') or 0) < start:
+                continue
+            p, ts = o.get('payload') or {}, o.get('timestamp')
+            t = p.get('type')
+            texts = [b.get('text') or '' for b in p.get('content') or [] if isinstance(b, dict)] if isinstance(p.get('content'), list) else []
+            if t == 'message' and p.get('role') == 'assistant':
+                s = '\n'.join(texts).strip()
+                if s:
+                    rows.append(('claude', ts, s))
+            elif t == 'message' and p.get('role') == 'user' and not boss:
+                s = '\n'.join(x for x in map(codex_user, texts) if x)
+                if s:
+                    rows.append(('user', ts, s))
+            elif t == 'agent_message':  # 代理之间的消息：主代理派的任务、子代理交回的结果
+                s, frm = '\n'.join(texts).strip(), p.get('author') or ''
+                if not s or frm == me:
+                    continue
+                if boss and frm == boss:
+                    rows.append(('followup' if any(r[0] == 'brief' for r in rows) else 'brief', ts, s))
+                else:
+                    rows.append((f"recv:{frm.rsplit('/', 1)[-1]}", ts, s))
+            elif tools and t in ('function_call', 'custom_tool_call') and p.get('name') != 'send_message':  # send_message 的正文是加密的
+                rows.append(('call', ts, f"{p.get('name')}: {p.get('arguments') or p.get('input') or ''}"))
+            elif tools and t in ('function_call_output', 'custom_tool_call_output'):
+                out = p.get('output')
+                s = out if isinstance(out, str) else '\n'.join(b.get('text') or '' for b in out or [] if isinstance(b, dict))
+                if s:
+                    rows.append(('result', ts, s))
+    return meta, rows
+
+
+def codex_build(a):
+    """把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存，后续按 -s codex 查询可直接读缓存。"""
+    t0, out, skipped = time.time(), {}, 0
+    names = {}
+    try:
+        with open(f'{CODEX}/session_index.jsonl', encoding='utf-8') as fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                    names[o['id']] = o.get('thread_name') or ''
+                except (ValueError, KeyError):
+                    pass
+    except OSError:
+        pass
+    paths = glob.glob(f'{CODEX}/sessions/**/*.jsonl.zst', recursive=True) + glob.glob(f'{CODEX}/archived_sessions/**/*.jsonl.zst', recursive=True)
+    for i, path in enumerate(paths, 1):
+        meta, rows = codex_read(path)
+        if meta is None:
+            skipped += 1
+        elif meta['id'] in out:  # 长对话会分页续写到新文件里，ID 不变；几页合成一场
+            e = out[meta['id']]
+            e['paths'].append(path)
+            e['mtime'] = max(e['mtime'], os.path.getmtime(path))
+            e['rows'] = sorted(dict.fromkeys(map(tuple, e['rows'] + rows)), key=lambda r: r[1] or '')
+        else:
+            meta.pop('path')
+            meta.update(title=names.get(meta['id'], ''), paths=[path], mtime=os.path.getmtime(path), rows=sorted(rows, key=lambda r: r[1] or ''))
+            out[meta['id']] = meta
+        if i % 500 == 0:
+            print(f'  {i}/{len(paths)}', file=sys.stderr)
+    out = list(out.values())
+    os.makedirs(os.path.dirname(CODEX_CACHE), exist_ok=True)
+    with open(CODEX_CACHE + '.tmp', 'w', encoding='utf-8') as fh:
+        for e in out:
+            fh.write(json.dumps(e, ensure_ascii=False) + '\n')
+    os.replace(CODEX_CACHE + '.tmp', CODEX_CACHE)
+    subs = sum(e['sub'] for e in out)
+    print(f'Codex 缓存写好了：{CODEX_CACHE}（{os.path.getsize(CODEX_CACHE) / 1e6:.0f} MB）\n'
+          f'主会话 {len(out) - subs} 场，派出的子代理 {subs} 个；跳过内部安全审批子代理 {skipped} 个；用时 {time.time() - t0:.0f} 秒')
+
+
+_codex = None
+
+
+def codex():
+    global _codex
+    if _codex is None:
+        try:
+            with open(CODEX_CACHE, encoding='utf-8') as fh:
+                _codex = {e['id']: e for e in map(json.loads, fh)}
+        except FileNotFoundError:
+            sys.exit('sess: 还没有 Codex 的正文缓存，先运行一次 sess codex-build（一两分钟）')
+    return _codex
+
+
+def cx(f):
+    return codex()[f[6:]]
+
+
+def codex_note():
+    last = max((e['mtime'] for e in codex().values()), default=0)
+    if not last:
+        return ''
+    return f'（Codex 正文缓存最晚到 {datetime.datetime.fromtimestamp(last):%Y-%m-%d}；有新记录时运行 sess codex-build 更新）\n'
+
+
+def files(days, src=None, sub=False):
+    """[(修改时间, 路径, 来源)]，新的在前。sub 为真时带上子代理的对话。Codex 的“路径”写成 codex:ID，只在 src 为 codex 时给。"""
+    if src == 'codex':
+        return sorted(((e['mtime'], 'codex:' + k, 'codex') for k, e in codex().items()
+                       if (sub or not e['sub']) and (days is None or time.time() - e['mtime'] <= days * 86400)), reverse=True)
+    cands = []
+    if src in (None, 'claude'):
+        cands += [(f, 'claude') for f in glob.glob(ROOT + '/*/*.jsonl') + (claude_subs() if sub else [])]
+    if src in (None, 'anti'):
+        cands += [(f, 'anti') for f in anti_files(sub=sub)]
+    out = []
+    for f, s in cands:
+        m = os.path.getmtime(f)
+        if days is None or time.time() - m <= days * 86400:
+            out.append((m, f, s))
+    return sorted(out, reverse=True)
+
+
+def anti_events(f, tools):
+    title, sub, parent, name = am(f)
+    yield 'title', None, title or name, None
+    briefed = False
+    with open(f, encoding='utf-8', errors='replace') as fh:
+        for raw in fh:
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            t, ts, c = o.get('type'), o.get('created_at'), o.get('content') or ''
+            if t == 'USER_INPUT':
+                m = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', c, re.S)
+                s = (m.group(1) if m else c).strip()
+                if s and not sub:
+                    yield 'user', ts, s, None
+            elif t == 'SYSTEM_MESSAGE' and sub:  # 子对话的任务书、追加指令、别的对话发来的消息都在这里；不带 [Message] 的是系统提醒
+                m = MSG.match(c)
+                if not m:
+                    continue
+                sender, body = m.group(1), c[m.end():].rstrip().removesuffix('</SYSTEM_MESSAGE>').rstrip()
+                if '/' in sender:  # 本对话ID/task-N：后台命令跑完、定时巡检的通知
+                    if tools:
+                        yield 'result', ts, body, None
+                elif sender == parent:
+                    yield 'followup' if briefed else 'brief', ts, body, None
+                    briefed = True
+                else:
+                    yield f'recv:{sender[:8]}', ts, body, None
+            elif t == 'PLANNER_RESPONSE':
+                calls = o.get('tool_calls') or []
+                said = [x for x in calls if sub and x.get('name') in ('send_message', 'post_message')]  # 子对话的汇报写在这两个工具里
+                if tools:
+                    for call in calls:
+                        if call in said:
+                            continue
+                        a = call.get('args') or {}
+                        body = a.get('CommandLine') or a.get('Path') or json.dumps(a, ensure_ascii=False)
+                        yield 'call', ts, f"{call.get('name')}: {body}", None
+                if c.strip():
+                    yield 'claude', ts, c.strip(), None
+                for call in said:
+                    a = call.get('args') or {}
+                    if call.get('name') == 'post_message':
+                        yield 'report', ts, str(a.get('text') or ''), None
+                    else:
+                        to = str(a.get('Recipient') or '')
+                        yield 'report' if to == parent else f'sent:{to[:8]}', ts, str(a.get('Message') or ''), None
+            elif t == 'GENERIC' and tools and c:
+                yield 'result', ts, c, None
+
+
+def events(f, tools=False, src='claude'):
+    """逐条给出 (角色, 时间, 文字, 目录)。角色：title / user / claude（两边的 AI 回复都用这个）/ call / result。"""
+    if src == 'anti':
+        yield from anti_events(f, tools)
+        return
+    if src == 'codex':
+        e = cx(f)
+        yield 'title', None, e['title'] or ' '.join(x for x in (e['nick'], e['task']) if x), None
+        rows = sorted((r for p in e['paths'] for r in codex_read(p, tools=True)[1]), key=lambda r: r[1] or '') if tools else e['rows']
+        for role, ts, s in rows:
+            yield role, ts, s, e['cwd']
+        return
+    rows, queued, sub = [], [], is_sub(f, src)
+    briefed, handbacks = False, set()
+    if sub:
+        rows.append(('title', None, sub_meta(f).get('description', ''), None))
+    with open(f, 'rb') as fh:
+        for raw in fh:
+            if not any(k in raw for k in KEEP):
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            t = o.get('type')
+            if t == 'custom-title':
+                rows.append(('title', None, o.get('customTitle', ''), None))
+                continue
+            if o.get('isSidechain') and not sub:
+                continue
+            if t == 'attachment':  # 用户在 AI 干活途中插进来的话
+                a = o.get('attachment') or {}
+                if a.get('type') == 'queued_command' and (a.get('origin') or {}).get('kind') == 'human':
+                    s = user_said(a.get('prompt'))
+                    if s:
+                        queued.append(len(rows))
+                        rows.append(('user', o.get('timestamp'), s, o.get('cwd')))
+                continue
+            if t not in ('user', 'assistant'):
+                continue
+            c = (o.get('message') or {}).get('content')
+            ts, cwd = o.get('timestamp'), o.get('cwd')
+            if sub and t == 'user':
+                if (o.get('origin') or {}).get('kind') == 'coordinator':  # 主代理中途追加的指令
+                    s = text_of(c).strip().removeprefix(COORD_HEAD).strip().removesuffix(COORD_TAIL).strip()
+                    rows.append(('followup', ts, s, cwd))
+                    continue
+                if not briefed and not o.get('isMeta'):  # 第一条 user 记录是任务书
+                    briefed = True
+                    rows.append(('brief', ts, text_of(c).strip(), cwd))
+                    continue
+            if o.get('isMeta'):
+                continue
+            if isinstance(c, list):
+                for b in c:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get('type') == 'tool_use' and b.get('name') == 'SubagentHandback':  # 子代理的汇报
+                        handbacks.add(b.get('id'))
+                        rows.append(('report', ts, str((b.get('input') or {}).get('message') or ''), cwd))
+                    elif tools and b.get('type') == 'tool_use':
+                        inp = b.get('input') or {}
+                        body = inp.get('command') or inp.get('prompt') or json.dumps(inp, ensure_ascii=False)
+                        rows.append(('call', ts, f"{b.get('name')}: {body}", cwd))
+                    elif tools and b.get('type') == 'tool_result' and b.get('tool_use_id') not in handbacks:
+                        rows.append(('result', ts, text_of(b.get('content')), cwd))
+            s = text_of(c).strip() if t == 'assistant' else user_said(c) if human(o, sub) else ''
+            if s:
+                rows.append(('claude' if t == 'assistant' else 'user', ts, s, cwd))
+    # 插话有一部分会紧接着再记成一条普通的用户消息，这种只留普通的那条
+    for i in queued:
+        later = [r for k, r in enumerate(rows[i + 1:], i + 1) if r and r[0] == 'user' and k not in queued][:3]
+        if any(r[2] == rows[i][2] for r in later):
+            rows[i] = None
+    yield from (r for r in rows if r)
+
+
+def human(o, sub):
+    """这条 user 记录是不是真人打的字。新记录有来源字段，别的会话、宿主程序代发的都标得出来；旧记录没有，只能靠 user_said 按开头排除。"""
+    if sub or o.get('isCompactSummary'):
+        return False
+    if 'origin' in o:
+        return (o['origin'] or {}).get('kind') == 'human'
+    return o.get('turnOrigin', 'human') == 'human'
+
+
+def children(f, src):
+    """这场会话派出的子代理：[(时间, ID 前 8 位或 None, 类型, 说明)]。
+    Claude 按自己记录里的派出调用和返回的 agentId 配对，分叉会话里也对得上；Antigravity 查会话列表库。"""
+    if src == 'anti':
+        out = []
+        for cid, (_, _, parent, name) in anti_meta().items():
+            if parent == anti_id(f):
+                ts = None
+                for p in anti_files(cid, sub=True)[:1]:
+                    with open(p, encoding='utf-8', errors='replace') as fh:
+                        try:
+                            ts = json.loads(fh.readline()).get('created_at')
+                        except ValueError:
+                            pass
+                out.append((ts, cid[:8], name, ''))
+        return sorted(out, key=lambda r: r[0] or '')
+    if src == 'codex':
+        me = own_id(f, src)
+        return sorted(((e['rows'][0][1] if e['rows'] else None, short(k, src), e['nick'], e['task'])
+                       for k, e in codex().items() if e['sub'] and e['parent'] == me), key=lambda r: r[0] or '')
+    calls, sub = {}, is_sub(f, src)
+    with open(f, 'rb') as fh:
+        for raw in fh:
+            if b'"tool_' not in raw:
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            c = (o.get('message') or {}).get('content')
+            if o.get('type') not in ('user', 'assistant') or not isinstance(c, list) or (o.get('isSidechain') and not sub):
+                continue
+            for b in c:
+                if not isinstance(b, dict):
+                    continue
+                if b.get('type') == 'tool_use' and b.get('name') in ('Agent', 'Task'):
+                    inp = b.get('input') or {}
+                    calls[b.get('id')] = [o.get('timestamp'), None, inp.get('subagent_type') or 'general-purpose', inp.get('description') or '']
+                elif b.get('type') == 'tool_result' and b.get('tool_use_id') in calls:
+                    m = re.search(r'agentId: ?([0-9a-f]{17})', text_of(b.get('content')))
+                    if m:
+                        calls[b['tool_use_id']][1] = m.group(1)[:8]
+    return list(calls.values())
+
+
+def recent(last_ts, mtime, days):
+    """这场会话最后一次有动静是不是在最近 days 天内。list 和 grep 都用它，范围才一致。"""
+    if days is None:
+        return True
+    d = local(last_ts)
+    return time.time() - (d.timestamp() if d else mtime) <= days * 86400
+
+
+def cmd_list(a):
+    n, silent, rows = 0, 0, []
+    if a.src == 'codex':
+        print(codex_note())
+    for m, f, src in files(a.days, a.src):
+        title, users, cwds, last = '', [], Counter(), None
+        for role, ts, s, cwd in events(f, src=src):
+            if role == 'title':
+                title = s
+            elif role == 'user':
+                users.append(s)
+            last = ts or last
+            if cwd:
+                cwds[cwd] += 1
+        when = local(last) or datetime.datetime.fromtimestamp(m).astimezone()
+        if not recent(last, m, a.days):
+            continue
+        if not users:
+            silent += 1
+            continue
+        if a.keyword and a.keyword.lower() not in (title + '\n' + '\n'.join(users)).lower():
+            continue
+        home = os.path.expanduser('~')
+        cwd = f"  [{cwds.most_common(1)[0][0].replace(home, '~')}]" if cwds else ''
+        rows.append((when, f"{when:%m-%d %H:%M}  {SRC_NAME[src]}  {short(sid(f, src), src)}  {title or '（无标题）'}{cwd}  用户说了 {len(users)} 次\n    开头：{clip(users[0], 110)}"))
+    for _, line in sorted(rows, reverse=True):
+        print(line)
+        n += 1
+    print(f'\n共 {n} 场' + (f'（最近 {a.days:g} 天）' if a.days is not None else '')
+          + (f'；另有 {silent} 场没有用户发言（定时任务、别的会话开的之类），没列出' if silent and not a.keyword else ''))
+
+
+def label(role, src, grep=False):
+    k, _, peer = role.partition(':')
+    if k == 'claude' or grep and k in AI_SIDE:
+        return SRC_NAME[src]
+    if k in ('sent', 'recv'):
+        return f'发给 {peer}' if k == 'sent' else f'收到 {peer} 的消息'
+    return ('' if grep or k not in ('call', 'result') else '  ') + LABEL[k]
+
+
+def cmd_grep(a):
+    pat = re.compile(a.pattern, re.I if a.ignore_case else 0)
+    # -r user 只指真人说的话；子代理收到的消息不搜，原文就是发送方那边的汇报，搜了会一段话命中两次
+    text = {'user', 'brief', 'followup'} | AI_SIDE
+    want = {'user': {'user'}, 'claude': AI_SIDE, 'ai': AI_SIDE, 'tool': {'call', 'result'}, 'all': text | {'call', 'result'}}.get(a.role, text)
+    shown, scanned, seen = 0, 0, {}
+    folded, forks = [], []
+    if a.src == 'codex':
+        print(codex_note(), end='')
+    for m, f, src in files(a.days, a.src, a.sub):
+        me, title, cand, last = sid(f, src) if is_sub(f, src) else short(sid(f, src), src), '', [], None
+        for role, ts, s, _ in events(f, tools=bool(want & {'call', 'result'}), src=src):
+            last = ts or last
+            if role == 'title':
+                title = s
+            elif role.partition(':')[0] in want:
+                mt = pat.search(s)
+                if mt:
+                    lo = max(0, mt.start() - a.width // 2)
+                    snip = ('…' if lo else '') + ' '.join(s[lo:mt.end() + a.width // 2].split()) + '…'
+                    cand.append(((ts, role, mt.start(), snip), snip))
+        if not recent(last, m, a.days):
+            continue
+        scanned += 1
+        # 分叉出来的会话带着同样的历史：同一句话只在先遇到的那场里展开，后面的场次注明和谁重复。
+        # Antigravity 的时间只到秒，同一步的几条命令时间相同，所以同一场里的相同记录不算重复
+        hits, same = [], Counter()
+        for key, snip in cand:
+            if key[0] and seen.get(key, me) != me:
+                same[seen[key]] += 1
+            else:
+                seen[key] = me
+                hits.append((key[0], key[1], snip))
+        title = title or '（无标题）'
+        same_note = '；'.join(f'{n} 处和 {o} 相同' for o, n in same.most_common()) if same else ''
+        if not hits:
+            if same:
+                forks.append(f'  {SRC_NAME[src]}  {me}  {title}  （{same_note}）')
+            continue
+        if shown >= a.max:  # 到了显示上限也接着扫完，只是不展开，免得较早的会话被悄悄丢掉
+            folded.append(f'  {SRC_NAME[src]}  {me}  {title}  {len(hits)} 处')
+            continue
+        print(f"\n== {SRC_NAME[src]}  {me}  {title}  共 {len(hits)} 处" + (f'（另有{same_note}，分叉会话共有的历史）' if same else ''))
+        for ts, role, snip in hits[:max(1, a.per)]:
+            d = local(ts)
+            print(f"  {d:%m-%d %H:%M} " if d else '  ', f'[{label(role, src, grep=True)}]', snip)
+            shown += 1
+        jump = f'sess show {short(own_id(f, src), src)} -g {shlex.quote(a.pattern)}' + (' -i' if a.ignore_case else '') \
+            + (' --tools' if any(r in ('call', 'result') for _, r, _ in hits) else '') + (' -s codex' if src == 'codex' else '')
+        more = f'这场还有 {len(hits) - a.per} 处；' if len(hits) > a.per else ''
+        print(f'  （{more}看前后文：{jump}）')
+    if forks:
+        print(f'\n下面 {len(forks)} 场是分叉会话，命中的内容都在上面已经列过的会话里：')
+        print('\n'.join(forks[:60]) + (f'\n  …另有 {len(forks) - 60} 场' if len(forks) > 60 else ''))
+    if folded:
+        print(f'\n到了 -n {a.max} 条的显示上限，下面 {len(folded)} 场也有命中但没展开（加 -n 调大，或缩小 -d）：')
+        print('\n'.join(folded[:150]) + (f'\n  …另有 {len(folded) - 150} 场' if len(folded) > 150 else ''))
+    span = f'最近 {a.days:g} 天的' if a.days is not None else '全部'
+    if not shown:
+        print(f'没有匹配（扫了{span} {scanned} 场' + ('' if want & {'call'} else '，只搜了用户和 AI 的正文；命令和命令输出加 -r all')
+              + ('' if a.sub else '，子代理的对话加 --sub') + ('；更早的加 -d 天数或 -a' if a.days is not None else '') + '）'
+              + ('\nCodex 压缩归档默认不纳入日常扫描，需要的话加 -s codex' if a.src is None else ''))
+        sys.exit(1)
+    print(f'\n扫了{span} {scanned} 场，{len(set(seen.values()))} 场有命中' + (f'，另有 {len(forks)} 场分叉会话含同样的内容' if forks else ''))
+
+
+def cmd_show(a):
+    if a.grep and a.tail:
+        sys.exit('sess: -g 和 --tail 不能一起用')
+    cands = []
+    if a.src in (None, 'claude'):
+        cands += [(f, 'claude') for f in glob.glob(f'{ROOT}/*/{a.id}*.jsonl') + claude_subs(a.id)]
+    if a.src in (None, 'anti'):
+        cands += [(f, 'anti') for f in anti_files(a.id, sub=True)]
+    if a.src == 'codex' or a.src is None and not cands and os.path.exists(CODEX_CACHE):  # 明确给了 ID，就不算干扰：另两边找不到时也去 Codex 里找
+        cands += [('codex:' + k, 'codex') for k in codex() if k.startswith(a.id)]
+    if len(cands) != 1:
+        sys.exit(f'sess: 找到 {len(cands)} 个以 {a.id} 开头的会话' + (''.join(f'\n  {SRC_NAME[s]}  {sid(f, s)}' for f, s in cands[:10])))
+    f, src = cands[0]
+    want = {'user': {'user'}, 'claude': AI_SIDE, 'ai': AI_SIDE, 'all': {'user', 'brief', 'followup', 'recv'} | AI_SIDE}[a.role]
+    if a.tools:
+        want |= {'call', 'result'}
+    title, rows = '', []
+    for role, ts, s, _ in events(f, tools=a.tools, src=src):
+        if role == 'title':
+            title = s
+        elif role.partition(':')[0] in want:
+            rows.append((role, ts, s))
+    if a.tail:
+        rows = rows[-a.tail:]
+    head = sid(f, src)
+    if is_sub(f, src) and src == 'claude':
+        meta = sub_meta(f)
+        head += f"（{meta['agentType']}）" if meta.get('agentType') else ''
+        head += f"（由子代理 {meta['parentAgentId'][:8]} 派出）" if meta.get('parentAgentId') else ''
+    if src == 'codex':
+        e = cx(f)
+        head += f"（{e['nick']}，任务 {e['task']}）" if e['sub'] else ''
+    print(f'# {title or "（无标题）"}  {SRC_NAME[src]}  {head}\n')
+    if src == 'codex':
+        print(codex_note())
+    kids = children(f, src)
+    if kids:
+        print('派出的子代理（用 sess show ID 打开）：')
+        for ts, cid, kind, desc in kids:
+            d = local(ts)
+            print(f"  {d:%m-%d %H:%M}  " if d else '  ', cid or '（未取得子代理 ID）', ' ', kind, ' ', desc, sep='')
+        print()
+    pat = re.compile(a.grep, re.I if a.ignore_case else 0) if a.grep else None
+    keep = range(len(rows))
+    if pat:
+        hits = {i for i, (_, _, s) in enumerate(rows) if pat.search(s)}
+        if not hits:
+            why = ([] if a.tools else ['命令和命令输出加 --tools 才搜得到']) + ([] if a.role == 'all' else [f'-r {a.role} 只搜了一方的话'])
+            print(f'这场里没有匹配 {a.grep}' + (f'（{"；".join(why)}）' if why else ''))
+            sys.exit(1)
+        keep = sorted({j for i in hits for j in range(max(0, i - a.context), min(len(rows), i + a.context + 1))})
+    prev = -1
+    for i in keep:
+        role, ts, s = rows[i]
+        if pat and prev >= 0 and i > prev + 1:
+            print(f'……（中间省略 {i - prev - 1} 条）……\n')
+        prev = i
+        hit = pat and i in hits
+        d = local(ts)
+        lim = a.width or (300 if role in ('call', 'result') else None)
+        if hit and lim and len(s) > lim:  # 命中的长命令和长输出，截命中处附近的一段
+            lo = max(0, min(pat.search(s).start() - lim // 2, len(s) - lim))
+            body = ('…' if lo else '') + s[lo:lo + lim] + ('…' if lo + lim < len(s) else '') + f'（共 {len(s)} 字）'
+        else:
+            body = s if not lim or len(s) <= lim else s[:lim] + f'…（共 {len(s)} 字）'
+        if hit:
+            body = pat.sub(lambda m: f'⟦{m.group(0)}⟧' if m.group(0) else '', body)
+        tag = f"{label(role, src)}{f' {d:%m-%d %H:%M}' if d else ''}{' · 命中' if hit else ''}"
+        print(f'【{tag}】', body, '' if role in ('call', 'result') else '\n')
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='sess', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    def src_opt(p):
+        p.add_argument('-s', dest='src', choices=['claude', 'anti', 'codex'], help='只看一边，默认看 Claude 和 Antigravity；codex 查 Codex 归档缓存')
+    def days_opt(p, n):
+        p.add_argument('-d', dest='days', type=float, help=f'最近几天，默认 {n}；-s codex 时默认不限')
+        p.add_argument('-a', dest='all', action='store_true', help='不限时间')
+        p.set_defaults(days_default=n)
+    p = sub.add_parser('list'); days_opt(p, 7); p.add_argument('-k', dest='keyword'); src_opt(p); p.set_defaults(fn=cmd_list)
+    p = sub.add_parser('grep'); p.add_argument('pattern'); days_opt(p, 30)
+    p.add_argument('-r', dest='role', default='text', choices=['text', 'user', 'ai', 'claude', 'tool', 'all']); p.add_argument('-n', dest='max', type=int, default=40)
+    p.add_argument('-w', dest='width', type=int, default=160); p.add_argument('-i', dest='ignore_case', action='store_true')
+    p.add_argument('--per', type=int, default=5, help='每场最多显示几处')
+    p.add_argument('--sub', action='store_true', help='把子代理的对话也搜进来（默认不含），命中标明是哪场会话的子代理'); src_opt(p); p.set_defaults(fn=cmd_grep)
+    p = sub.add_parser('show'); p.add_argument('id'); p.add_argument('-r', dest='role', default='all', choices=['user', 'ai', 'claude', 'all'])
+    p.add_argument('--tools', action='store_true'); p.add_argument('--tail', type=int); p.add_argument('-w', dest='width', type=int)
+    p.add_argument('-g', dest='grep', help='只看命中这个正则的条目和前后几条'); p.add_argument('-C', dest='context', type=int, default=2, help='-g 时前后各带几条，默认 2')
+    p.add_argument('-i', dest='ignore_case', action='store_true'); src_opt(p); p.set_defaults(fn=cmd_show)
+    p = sub.add_parser('codex-build', help='把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存'); p.set_defaults(fn=codex_build)
+    a = ap.parse_args()
+    if 'days_default' in a:
+        a.days = None if a.all or (a.days is None and a.src == 'codex') else a.days if a.days is not None else a.days_default
+    try:
+        a.fn(a)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+if __name__ == '__main__':
+    main()

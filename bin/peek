@@ -1,0 +1,1119 @@
+#!/usr/bin/env python3
+"""peek — 看图、看视频、看文档。生成的图放在临时目录，命令打印路径，再用 Read 打开。
+
+  peek info F...                    图片尺寸 / 音视频时长、帧率、编码 / PDF 页数
+  peek fit IMG [MAX=1600]           长边缩到 MAX
+  peek zoom IMG X Y W H [S=3]       裁出一块再放大 S 倍；四个数都 ≤1 时按占整图的比例算
+  peek sheet VIDEO [-f 起] [-t 止] [-n 张数=20 | -e 间隔] [-c 列] [-w 格宽]   带时间码和帧号的总览图
+                                    -e 写秒数，或写 1f、5f 表示每隔几帧（逐帧查剪切点用 -e 1f）
+  peek sheet PDF [-p 3-18]          带页码的总览图
+  peek sheet IMG IMG... 或 目录      带文件名的总览图
+  peek frame VIDEO T... [-w 宽]     抽整帧；T 是时间时给出那一刻屏幕上正在显示的那一帧
+  peek page PDF N... [-r DPI=150]   单页渲染成图
+  peek loud F...                    响度 LUFS、真峰值 dBTP、响度范围 LU（多条音轨逐条量）
+  peek text F [-p 范围] [--head N] [--formulas] [--all]
+                                    docx/xlsx/xls/csv/pptx/pdf/html/doc/rtf 转文字；默认最多输出 6 万字，--all 不限
+                                    -p：PDF 和 PPT 写页码范围 3-18，表格写表名（或表名的一部分）；别的格式不支持 -p
+                                    --head N：每页、每张表、每节只看前 N 行
+  peek grep F 正则 [-i] [-C 行数] [-p 范围] [-m 条数=60]   在文档里搜，带页码或表名行号；
+                                    被换行或空格拆开的命中另外列在后面；英文默认区分大小写，-i 不区分
+
+时间写 12.5、1:23、1:02:03.5，或 300f（第 300 帧，从 0 数）。
+抽出的每一帧都和时间表核对过，对不上会报错；文件里有几条视频流时只看第一条。
+"""
+import argparse, bisect, hashlib, json, os, re, shutil, subprocess, sys, tempfile, unicodedata, zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+# 非登录终端（如 Coding Agent 执行环境、launchd）的 PATH 里常缺少这两个目录，ffmpeg、pandoc、pdftotext 通常装在这里
+os.environ['PATH'] = os.pathsep.join([os.environ.get('PATH', ''), '/opt/homebrew/bin', '/usr/local/bin'])
+
+OUT = os.path.join(tempfile.gettempdir(), 'peek')
+IMG_EXT = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.heic', '.heif'}
+TABLE_EXT = {'.xlsx', '.xlsm', '.xls'}
+FONTS = ['/System/Library/Fonts/Hiragino Sans GB.ttc', '/System/Library/Fonts/STHeiti Medium.ttc',
+         '/System/Library/Fonts/Helvetica.ttc']
+TEXT_CAP = 60000
+NOTES = []  # 读文档时要让调用方知道的事（扫描件、截断、编码），在输出末尾打印
+
+
+def die(msg):
+    sys.exit('peek: ' + msg)
+
+
+def run(cmd, **kw):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', **kw)
+    except FileNotFoundError:
+        die(f'找不到 {cmd[0]} 这个程序（PATH 里没有）')
+    if r.returncode:
+        die(f"{cmd[0]} 失败：{(r.stderr or r.stdout).strip()[-400:]}")
+    return r
+
+
+def out_path(src, tag, ext):
+    os.makedirs(OUT, exist_ok=True)
+    src = os.path.abspath(src)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    where = hashlib.md5(src.encode()).hexdigest()[:4]  # 目录或扩展名不同的同名文件不互相覆盖
+    return os.path.join(OUT, f'{stem}-{where}-{tag}{ext}')
+
+
+def save_img(im, p, **kw):
+    tmp = f'{p}.{os.getpid()}.tmp'  # 先写到旁边再改名，两个 peek 同时写同一张图时不会读到半截
+    im.save(tmp, format='PNG' if p.endswith('.png') else 'JPEG', **kw)
+    os.replace(tmp, p)
+
+
+def ext_of(f):
+    return os.path.splitext(f)[1].lower()
+
+
+def need(f):
+    if not os.path.exists(f):
+        die(f'找不到 {f}')
+    return f
+
+
+def open_img(f):
+    from PIL import Image, ImageOps
+    src = need(f)
+    if ext_of(f) in ('.heic', '.heif'):
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:  # 没装 pillow_heif，让系统自带的 sips 先转成 PNG
+            src = out_path(f, 'heic', '.png')
+            run(['sips', '-s', 'format', 'png', f, '--out', src])
+    try:
+        raw = Image.open(src)
+    except Exception as ex:
+        die(f'{f} 打不开：{type(ex).__name__} {str(ex)[:200]}')
+    im = ImageOps.exif_transpose(raw)
+    im.format, im.frames = raw.format, getattr(raw, 'n_frames', 1)
+    return im
+
+
+def to_rgb(im):
+    """转成普通 RGB，返回 (图, 说明)。透明底要垫一层底色、16 位灰度要先压到 8 位，直接转会变成全黑或全白。"""
+    from PIL import Image
+    if im.mode.startswith('I;16') or im.mode in ('I', 'F'):
+        f = (im.convert('I') if im.mode.startswith('I;16') else im).convert('F')
+        hi = f.getextrema()[1]
+        top = 1.0 if hi <= 1 else 255 if hi <= 255 else 65535 if hi <= 65535 else hi
+        return f.point(lambda v: v * (255 / top)).convert('L').convert('RGB'), ''
+    if im.mode in ('RGBA', 'LA', 'PA') or (im.mode == 'P' and 'transparency' in im.info):
+        rgba = im.convert('RGBA')
+        if rgba.getchannel('A').getextrema()[0] < 255:
+            raw = rgba.resize((min(64, rgba.width), min(64, rgba.height))).tobytes()
+            px = [raw[k:k + 4] for k in range(0, len(raw), 4)]
+            wsum = sum(p[3] for p in px)
+            lum = sum((0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]) * p[3] for p in px) / wsum if wsum else 0
+            dark = lum < 140  # 内容偏深就垫白底，偏浅就垫深色底，不然字和底一个颜色
+            base = Image.new('RGBA', rgba.size, (255, 255, 255, 255) if dark else (48, 48, 48, 255))
+            base.alpha_composite(rgba)
+            return base.convert('RGB'), '透明底，已垫' + ('白底' if dark else '深色底')
+    return im.convert('RGB'), ''
+
+
+def font(size):
+    from PIL import ImageFont
+    for p in FONTS:
+        try:
+            return ImageFont.truetype(p, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def probe(f):
+    """返回 (容器信息, 视频流, 音频流列表, 平均帧率)。视频流取第一条不是封面图的，另有几条记在 v['others']。"""
+    r = run(['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', need(f)])
+    d = json.loads(r.stdout)
+    vs = [s for s in d['streams'] if s['codec_type'] == 'video' and s.get('disposition', {}).get('attached_pic') != 1]
+    v = vs[0] if vs else None
+    au = [s for s in d['streams'] if s['codec_type'] == 'audio']
+    fps = None
+    if v:
+        v['others'] = len(vs) - 1
+        n, _, m = (v.get('avg_frame_rate') or v.get('r_frame_rate') or '0/1').partition('/')
+        fps = float(n) / float(m or 1) if float(m or 1) else None
+    return d['format'], v, au, fps
+
+
+def timeline(f, v, fm):
+    """返回 (V, 说明)。V = (流序号, 文件起点, 每一帧的时刻, 关键帧的时刻)，时刻是相对文件起点的秒数，按显示顺序；帧号就是时刻表的下标。
+    不用“时间×平均帧率”去算帧号：可变帧率、画面比声音晚开始、小数取整，都会让算出来的帧和实际解出来的帧对不上。"""
+    sel = ['ffprobe', '-v', 'error', '-select_streams', str(v['index']), '-of', 'csv=p=0', f]
+    start = float(fm.get('start_time') or 0)
+    pk = [l.split(',') for l in run(sel + ['-show_entries', 'packet=pts_time,flags']).stdout.split('\n') if l.count(',') >= 1]
+    note = ''
+    if not pk or any(p[0] in ('', 'N/A') for p in pk):
+        # .mpg、avi 里带 B 帧的 H.264 有些包不记显示时间，只能逐帧解码数，慢但准
+        fr = [l.split(',') for l in run(sel + ['-show_entries', 'frame=best_effort_timestamp_time,key_frame']).stdout.split('\n') if l.count(',') >= 1]
+        fr, raw = [], fr
+        for k, t, *_ in raw:  # ffprobe 按它自己的字段顺序输出
+            if t not in ('', 'N/A'):
+                fr.append((float(t) - start, k == '1'))
+            elif len(fr) > 1:  # 末尾冲出来的几帧没有时间，ffmpeg 抽帧时按上一帧加一个帧间隔算，这里也这么算
+                fr.append((2 * fr[-1][0] - fr[-2][0], k == '1'))
+    else:
+        # 片子不是从关键帧开始时（从直播或长片中间截下来的 ts），第一个关键帧之前的包解不出画面
+        k0 = next((float(p[0]) - start for p in pk if 'K' in p[1]), None)
+        fr = [(float(p[0]) - start, 'K' in p[1]) for p in pk if 'D' not in p[1]]
+        n = len(fr)
+        fr = [x for x in fr if k0 is not None and x[0] >= k0 - 1e-6]
+        if n > len(fr):
+            note = f'文件开头有 {n - len(fr)} 帧解不出画面（片子不是从关键帧开始的），帧号从第一张能解出的画面算起，时间照文件里记的写'
+    if not fr:
+        die('读不到这个视频每一帧的时间；可以先 ffmpeg -i 原文件 -c copy 新文件.mp4 转封装成 mp4 再试')
+    return (v['index'], start, sorted(t for t, _ in fr), sorted(t for t, k in fr if k)), note
+
+
+def parse_secs(s):
+    t = 0.0
+    try:
+        for part in s.split(':'):
+            t = t * 60 + float(part)
+    except ValueError:
+        die(f'看不懂这个时间：{s}（写 12.5、1:23、1:02:03.5 或 300f）')
+    return t
+
+
+def fmt_t(t):
+    t = round(t + 1e-9, 2)
+    m, s = divmod(t, 60)
+    h, m = divmod(int(m), 60)
+    return (f'{h}:{m:02d}:{s:05.2f}' if h else f'{m}:{s:05.2f}')
+
+
+def locate(s, T):
+    """把用户写的时间或帧号换成帧的下标。时间对应那一刻屏幕上正在显示的那一帧。"""
+    n = len(T)
+    if s.endswith('f'):
+        try:
+            i = int(s[:-1])
+        except ValueError:
+            die(f'看不懂这个帧号：{s}')
+        if not 0 <= i < n:
+            die(f'这个视频的画面只有 {n} 帧（帧号 0 到 {n - 1}），没有第 {i} 帧')
+        return i
+    t = parse_secs(s)
+    end = T[-1] + (T[-1] - T[-2] if n > 1 else 0.04)
+    if t < 0 or t > end + 0.001:
+        die(f'{s} 超出了画面范围（画面从 {fmt_t(T[0])} 到 {fmt_t(end)}，共 {n} 帧）')
+    return max(0, bisect.bisect_right(T, t + 0.0005) - 1)
+
+
+def page_range(s, total):
+    if not s:
+        return 1, total
+    a, _, b = s.partition('-')
+    try:
+        a, b = int(a), int(b) if b else int(a)
+    except ValueError:
+        die(f'页码范围写成 3 或 3-18，看不懂 {s}')
+    if a < 1 or b < a:
+        die(f'页码从 1 开始，范围写成 3-18；收到的是 {s}')
+    if a > total:
+        die(f'一共只有 {total} 页')
+    return a, min(b, total)
+
+
+def spans(nums):
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(str(nums[i]) if i == j else f'{nums[i]}-{nums[j]}')
+        i = j + 1
+    return '、'.join(out[:12]) + (' 等' if len(out) > 12 else '')
+
+
+def pdf_pages(f):
+    m = re.search(r'Pages:\s+(\d+)', run(['pdfinfo', need(f)]).stdout)
+    return int(m.group(1))
+
+
+# ---------- info / fit / zoom ----------
+
+def info_one(f):
+    e = ext_of(need(f))
+    size = os.path.getsize(f)
+    hs = f'{size / 1e6:.1f}MB' if size > 1e6 else f'{size / 1e3:.0f}KB'
+    if e in IMG_EXT:
+        im = open_img(f)
+        print(f'{f}\n  图片 {im.width}x{im.height} {im.format or e[1:]} {im.mode} {hs}'
+              + (f'，动图共 {im.frames} 帧（peek 只看第一帧）' if im.frames > 1 else ''))
+    elif e == '.pdf':
+        info = run(['pdfinfo', f]).stdout
+        g = lambda k: (re.search(rf'{k}:\s+(.+)', info) or [None, '?'])[1].strip()
+        print(f'{f}\n  PDF {g("Pages")} 页，页面 {g("Page size")}，{hs}')
+    else:
+        fm, v, au, fps = probe(f)
+        dur = float(fm.get('duration', 0))
+        print(f'{f}\n  时长 {fmt_t(dur)}（{dur:.2f} 秒），{hs}，码率 {int(fm.get("bit_rate", 0)) // 1000} kbps')
+        if v:
+            V, note = timeline(f, v, fm)
+            T = V[2]
+            end = T[-1] + (T[-1] - T[-2] if len(T) > 1 else 0)
+            rot = next((abs(int(sd.get('rotation', 0))) for sd in v.get('side_data_list', []) if 'rotation' in sd), 0)
+            gaps = sorted(b - a for a, b in zip(T, T[1:]))
+            extra = ''
+            if rot in (90, 270):
+                extra += f'，带旋转标记，播放和抽帧时是 {v["height"]}x{v["width"]}'
+            if gaps and (gaps[-1] > 1.5 * gaps[len(gaps) // 2] or gaps[0] < 0.5 * gaps[len(gaps) // 2]):
+                extra += f'，帧间隔不均匀（{gaps[0] * 1000:.1f} 到 {gaps[-1] * 1000:.1f} 毫秒，可变帧率或丢帧）'
+            if v.get('color_transfer') in ('smpte2084', 'arib-std-b67'):
+                extra += f'，HDR（{v["color_transfer"]}）'
+            if T[0] > 0.001 or abs(end - dur) > 0.1:
+                extra += f'\n  画面从 {fmt_t(T[0])} 到 {fmt_t(end)}，和文件总时长不一样'
+            if v['others']:
+                extra += f'\n  文件里有 {v["others"] + 1} 条视频流，这里说的和抽帧用的都是第一条（流序号 {v["index"]}）'
+            if note:
+                extra += '\n  ' + note
+            print(f'  视频 {v["width"]}x{v["height"]} {fps:.3f} fps {v["codec_name"]} {v.get("pix_fmt", "")} 共 {len(T)} 帧（帧号 0 到 {len(T) - 1}）' + extra)
+        for i, s in enumerate(au):
+            print(f'  音频{f" 第 {i + 1} 条" if len(au) > 1 else ""} {s["codec_name"]} {s.get("sample_rate")} Hz {s.get("channels")} 声道')
+
+
+def cmd_info(a):
+    bad = False
+    for f in a.files:
+        try:
+            info_one(f)
+        except SystemExit as ex:  # 一个文件读不了不影响后面的
+            print(ex.code, file=sys.stderr)
+            bad = True
+        except Exception as ex:
+            print(f'peek: {f} 读不了：{type(ex).__name__} {str(ex)[:200]}', file=sys.stderr)
+            bad = True
+    if bad:
+        sys.exit(1)
+
+
+def cmd_fit(a):
+    im, note = to_rgb(open_img(a.img))
+    ow, oh = im.size
+    im.thumbnail((a.max, a.max))
+    p = out_path(a.img, f'fit{a.max}', '.jpg')
+    save_img(im, p, quality=90)
+    print(f'{p}  {im.width}x{im.height}（原图 {ow}x{oh}，缩小到 {im.width / ow:.3f} 倍{"；" + note if note else ""}）')
+
+
+def cmd_zoom(a):
+    from PIL import Image
+    im = open_img(a.img)
+    x, y, w, h = a.box
+    if max(x, y, w, h) <= 1:
+        x, y, w, h = x * im.width, y * im.height, w * im.width, h * im.height
+    elif any(0 < v < 1 for v in (x, y, w, h)):
+        die('四个数要么都是占整图的比例（都 ≤1），要么都是像素，不能混着写')
+    x, y = max(0, round(x)), max(0, round(y))
+    w, h = min(round(w), im.width - x), min(round(h), im.height - y)
+    if w <= 0 or h <= 0:
+        die(f'区域落在图外（图是 {im.width}x{im.height}）')
+    s = min(a.scale, 2400 / max(w, h)) if max(w, h) * a.scale > 2400 else a.scale
+    crop, note = to_rgb(im.crop((x, y, x + w, y + h)))
+    crop = crop.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+    p = out_path(a.img, f'zoom-{x}-{y}-{w}-{h}-x{s:g}', '.png')
+    save_img(crop, p)
+    print(f'{p}  {crop.width}x{crop.height}（原图区域 x={x} y={y} w={w} h={h}，放大 {s:.2f} 倍{"；" + note if note else ""}）')
+
+
+# ---------- sheet / frame / page ----------
+
+def grab(f, V, i, w, dst):
+    """把第 i 帧存成图。每次都让 ffmpeg 报出拿到的那帧的时间来核对，对不上就换一种更慢的取法，都对不上返回 None。
+    要核对是因为：ts、mpg 没有关键帧索引，跳过去常常拿到后面的关键帧；时间刻度粗的文件，跳转点取整后会早一帧。"""
+    idx, start, T, keys = V
+    t, tol = T[i], 0.0005
+    tmp = f'{dst}.{os.getpid()}.{i}{os.path.splitext(dst)[1]}'
+    k = keys[bisect.bisect_right(keys, t + tol) - 1] if keys and keys[0] <= t + tol else 0
+    # 先紧贴目标帧之前跳；不行就退到它前面的关键帧再往前一秒；还不行就从头解码（太长的片子不这么干）
+    seeks = [t - min((t - T[i - 1]) / 4 if i else 1, 0.002), k - 1] + ([0] if len(T) <= 40000 else [])
+    vf = f'select=gte(t\\,{start + t - tol:.6f}),showinfo' + (f',scale={w}:-2' if w else '')
+    got, tried = None, set()
+    for pos in seeks:
+        pos = max(pos, 0)
+        if pos in tried:
+            continue
+        tried.add(pos)
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        r = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', '-y', *(['-ss', f'{pos:.6f}'] if pos else []), '-copyts', '-i', f,
+                            '-map', f'0:{idx}', '-vf', vf, '-frames:v', '1', '-q:v', '2', tmp], capture_output=True, text=True, errors='replace')
+        tb = re.search(r'config in time_base: (\d+)/(\d+)', r.stderr)
+        pts = re.search(r' pts:\s*(-?\d+)', r.stderr)
+        if tb and pts and os.path.exists(tmp) and os.path.getsize(tmp):
+            got = int(pts[1]) * int(tb[1]) / int(tb[2]) - start
+            if abs(got - t) < tol:
+                os.replace(tmp, dst)
+                return dst
+        grab.err = (f'试了 {len(tried)} 种取法，拿到的都不是这一帧（最后一次拿到的是 {fmt_t(got)} 处的帧）' if got is not None
+                    else (r.stderr.strip().split('\n') or [''])[-1][-300:])
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    grab.err += '；可以先 ffmpeg -i 原文件 -c copy 新文件.mp4 转封装成 mp4 再试'
+    return None
+
+
+def compose(tiles, cols, src, tag, tw):
+    """tiles: [(标签, 图片路径)]，每格宽 tw，每 8 行出一张图。"""
+    from PIL import Image, ImageDraw
+    paths, per = [], cols * 8
+    ft = font(max(13, tw // 22))
+    for k in range(0, len(tiles), per):
+        chunk = tiles[k:k + per]
+        ims = []
+        for _, p in chunk:
+            im = Image.open(p).convert('RGB')
+            if im.width > tw:
+                im = im.resize((tw, max(1, round(im.height * tw / im.width))))
+            ims.append(im)
+        rows = [ims[r:r + cols] for r in range(0, len(ims), cols)]
+        hs = [max(im.height for im in row) for row in rows]
+        sheet = Image.new('RGB', (cols * tw + (cols - 1) * 4, sum(hs) + (len(rows) - 1) * 4), '#202020')
+        d = ImageDraw.Draw(sheet)
+        oy = 0
+        for r, row in enumerate(rows):
+            for c, im in enumerate(row):
+                label, ox = chunk[r * cols + c][0], c * (tw + 4)
+                sheet.paste(im, (ox, oy))
+                while len(label) > 4 and d.textlength(label, font=ft) > tw - 12:
+                    label = label[:-2] + '…' if not label.endswith('…') else label[:-2] + '…'
+                bb = d.textbbox((0, 0), label, font=ft)
+                d.rectangle((ox, oy, ox + bb[2] + 10, oy + bb[3] + 8), fill='black')
+                d.text((ox + 5, oy + 3), label, font=ft, fill='#ffe14d')
+            oy += hs[r] + 4
+        p = out_path(src, f'{tag}{"-" + str(k // per + 1) if len(tiles) > per else ""}', '.jpg')
+        save_img(sheet, p, quality=88)
+        paths.append((p, sheet.size, chunk[0][0], chunk[-1][0]))
+    for p, (sw, sh), first, last in paths:
+        print(f'{p}  {sw}x{sh}，{first} 到 {last}')
+
+
+def cmd_sheet(a):
+    tmp = tempfile.mkdtemp(prefix='peek-')
+    try:
+        sheet_in(a, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def sheet_in(a, tmp):
+    srcs = a.src
+    if len(srcs) == 1 and os.path.isdir(srcs[0]):
+        srcs = sorted(os.path.join(srcs[0], n) for n in os.listdir(srcs[0]) if ext_of(n) in IMG_EXT)
+        if not srcs:
+            die('目录里没有图片')
+    first = need(srcs[0])
+    e = ext_of(first)
+    if e in IMG_EXT:
+        w, cols = a.width or 384, a.cols or 4
+        tiles = []
+        for i, f in enumerate(srcs):
+            im, _ = to_rgb(open_img(f))
+            im.thumbnail((w, w * 3))
+            p = os.path.join(tmp, f'{i:04d}.jpg')
+            im.save(p, quality=88)
+            tiles.append((os.path.basename(f), p))
+        compose(tiles, cols, a.src[0], f'sheet-n{len(tiles)}-w{w}-c{cols}', w)
+    elif e == '.pdf':
+        lo, hi = page_range(a.pages, pdf_pages(first))
+        w, cols = a.width or 320, a.cols or 6
+        run(['pdftoppm', '-jpeg', '-f', str(lo), '-l', str(hi), '-scale-to-x', str(w), '-scale-to-y', '-1', first, os.path.join(tmp, 'p')])
+        files = sorted(os.listdir(tmp), key=lambda n: int(re.search(r'-(\d+)\.jpg$', n).group(1)))
+        tiles = [(f'p{int(re.search(r"-(\d+)\.jpg$", n).group(1))}', os.path.join(tmp, n)) for n in files]
+        compose(tiles, cols, first, f'sheet-p{lo}-{hi}-w{w}-c{cols}', w)
+    else:
+        fm, v, _, _ = probe(first)
+        if not v:
+            die('这个文件没有视频画面')
+        V, note = timeline(first, v, fm)
+        T = V[2]
+        i0 = locate(a.start, T) if a.start else 0
+        i1 = locate(a.to, T) if a.to else len(T) - 1
+        if i1 < i0:
+            die('-f 在 -t 之后了')
+        if a.every and a.every.endswith('f'):
+            step = int(a.every[:-1]) if a.every[:-1].isdigit() else 0
+            if step < 1:
+                die('-e 写成 1f、5f 这样的帧数，或者秒数')
+            idx = list(range(i0, i1 + 1, step))
+        elif a.every:
+            e_s = parse_secs(a.every)
+            if e_s <= 0 or (T[i1] - T[i0]) / e_s > 5000:
+                die('-e 的间隔要大于 0，而且别让格子多到几千个')
+            idx = sorted({bisect.bisect_right(T, T[i0] + k * e_s + 0.0005) - 1 for k in range(int((T[i1] - T[i0]) / e_s + 1e-6) + 1)})
+        else:
+            n = 20 if a.n is None else a.n
+            if n < 1:
+                die('-n 至少是 1')
+            idx = sorted({i0 + round(k * (i1 - i0) / max(1, n - 1)) for k in range(n)})
+        if len(idx) > 200:
+            die(f'要抽 {len(idx)} 帧，太多了；调大 -e 或缩小时间范围')
+        w, cols = a.width or 384, a.cols or 5
+        with ThreadPoolExecutor(8) as ex:
+            files = list(ex.map(lambda i: grab(first, V, i, w, os.path.join(tmp, f'{i:07d}.jpg')), idx))
+        tiles = [(f'{fmt_t(T[i])}  {i}f', p) for i, p in zip(idx, files) if p]
+        lost = [i for i, p in zip(idx, files) if not p]
+        if not tiles:
+            die(f"一帧都没抽出来：{getattr(grab, 'err', '')}")
+        compose(tiles, cols, first, f'sheet-{idx[0]}f-{idx[-1]}f-n{len(idx)}-w{w}-c{cols}', w)
+        if lost:
+            print(f'[注意] 有 {len(lost)} 帧没抽出来，总览图里没有它们：{"、".join(str(i) + "f" for i in lost[:20])}。{grab.err}')
+        if note:
+            print(f'[注意] {note}')
+
+
+def cmd_frame(a):
+    fm, v, _, _ = probe(a.video)
+    if not v:
+        die('这个文件没有视频画面')
+    V, note = timeline(a.video, v, fm)
+    T = V[2]
+    for s in a.times:
+        i = locate(s, T)
+        p = out_path(a.video, f'f{i}' + (f'-w{a.width}' if a.width else ''), '.png')
+        if not grab(a.video, V, i, a.width, p):
+            die(f'第 {i} 帧（{s}）抽不出来：{grab.err}')
+        print(f'{p}  {fmt_t(T[i])}  第 {i} 帧')
+    if note:
+        print(f'[注意] {note}')
+
+
+def cmd_page(a):
+    total = pdf_pages(a.pdf)
+    for n in a.pages:
+        if not 1 <= n <= total:
+            die(f'这份 PDF 只有 {total} 页')
+        base = out_path(a.pdf, f'p{n}-r{a.dpi}', '')
+        run(['pdftoppm', '-png', '-r', str(a.dpi), '-f', str(n), '-l', str(n), '-singlefile', a.pdf, base])
+        print(base + '.png')
+
+
+# ---------- loud ----------
+
+def cmd_loud(a):
+    for f in a.files:
+        _, _, au, _ = probe(f)
+        if not au:
+            die(f'{f} 没有音轨')
+        print(f)
+        for k in range(len(au)):
+            r = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', '-i', f, '-map', f'0:a:{k}', '-af', 'ebur128=peak=true', '-f', 'null', '-'],
+                               capture_output=True, text=True, errors='replace')
+            tail = r.stderr[r.stderr.rfind('Summary:'):] if 'Summary:' in r.stderr else ''
+            if not tail:
+                die(f'{f} 量不出响度：{r.stderr.strip()[-300:]}')
+            g = lambda pat: (re.search(pat, tail) or [None, '?'])[1]
+            i_lufs = g(r"I:\s+(-?[\d.]+) LUFS")
+            print((f'  第 {k + 1} 条音轨：' if len(au) > 1 else '  ')
+                  + f'整体响度 {i_lufs} LUFS，真峰值 {g(r"Peak:\s+(-?[\d.]+|-inf) dBFS")} dBTP，响度范围 {g(r"LRA:\s+([\d.]+) LU")} LU'
+                  + ('（-70 表示静音或太短，量不出来）' if i_lufs == '-70.0' else ''))
+
+
+# ---------- text / grep ----------
+
+# 苹果“打印成 PDF”生成的文件里，一部分常用字存成了长得一样的部首字符，用正常汉字搜不到，输出前换回来
+RADICALS = {cp: unicodedata.normalize('NFKC', chr(cp)) for cp in range(0x2F00, 0x2FD6)}
+# 兼容规范化给的是康熙字典的字形，⼾⿈⾭ 会变成和简体常用字只差字形的 戶黃靑，搜“用户”搜不到，所以这三个也换掉
+RADICALS.update({ord(k): v for k, v in zip('⼾⿈⾭⺁⺒⺓⺜⺝⺬⻇⻡⺟⺠⺩⺮⺼⻁⻄⻅⻆⻉⻋⻑⻓⻔⻗⻘⻙⻚⻛⻜⻝⻢⻣⻤⻥⻦⻧⻨⻩⻪⻬⻮⻰⻳',
+                                           '户黄青厂巳幺日月示角首母民王竹肉虎西见角贝车長长门雨青韦页风飞食马骨鬼鱼鸟卤麦黄黾齐齿龙龟')})
+
+
+def formula_text(x):
+    """openpyxl 把数组公式、模拟运算表读成对象，直接转字符串是一串内存地址。"""
+    t = getattr(x, 'text', None)
+    if isinstance(t, str):
+        return t
+    return '（模拟运算表）' if type(x).__name__ == 'DataTableFormula' else str(x)
+
+
+def cell_str(c):
+    import datetime
+    if c is None:
+        return ''
+    if type(c).__name__ in ('ArrayFormula', 'DataTableFormula'):
+        return formula_text(c).replace('\n', '⏎').replace('\t', ' ')
+    if isinstance(c, bool):
+        return str(c)
+    if isinstance(c, float):  # 5700.0 写成 5700，168714.08000000002 写成 168714.08
+        return str(int(c)) if c.is_integer() and abs(c) < 1e15 else f'{c:.15g}'
+    if isinstance(c, datetime.datetime) and not (c.hour or c.minute or c.second or c.microsecond):
+        return c.date().isoformat()
+    return str(c).replace('\n', '⏎').replace('\t', ' ')
+
+
+def sheet_ok(names, pages):
+    """-p 写的表名对不上任何一张表时报错，不然输出是空的，看着像表里没东西。"""
+    if pages and not any(pages in n for n in names):
+        die(f'没有名字里含“{pages}”的表；这个文件的表是：{"、".join(names)}')
+
+
+def row_str(cells):
+    cells = [cell_str(c) for c in cells]
+    while cells and not cells[-1]:
+        cells.pop()
+    return '\t'.join(cells)
+
+
+def read_text_file(f, e):
+    raw = open(f, 'rb').read()
+    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return raw.decode('utf-16', errors='replace')
+    if b'\x00' in raw[:8192]:
+        die(f'{f} 是二进制文件，peek 不认识这种格式（{e or "没有扩展名"}）')
+    try:
+        return raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        pass
+    try:  # 国内银行和平台导出的 CSV 多半是 GBK，先试它；自动猜编码会把短的 GBK 文件猜成韩文
+        txt = raw.decode('gb18030')
+        NOTES.append('这个文件不是 UTF-8 编码，按 GBK 读的')
+        return txt
+    except UnicodeDecodeError:
+        pass
+    try:
+        from charset_normalizer import from_bytes
+        best = from_bytes(raw[:300000]).best()
+        if best:
+            NOTES.append(f'这个文件不是 UTF-8 编码，按 {best.encoding} 读的')
+            return raw.decode(best.encoding, errors='replace')
+    except ImportError:
+        pass
+    NOTES.append('这个文件的编码认不出来，按 UTF-8 硬读的，可能有乱码')
+    return raw.decode('utf-8', errors='replace')
+
+
+def is_percent(fmt, v):
+    """数字格式（正数;负数;零;文字 四段）里这个值用的那一段是不是百分比；引号里的、转义的、[Red] 这类不算。"""
+    secs = fmt.split(';')
+    s = secs[1] if v < 0 and len(secs) > 1 else secs[2] if v == 0 and len(secs) > 2 else secs[0]
+    return '%' in re.sub(r'"[^"]*"|\\.|\[[^\]]*\]', '', s)
+
+
+def xl_value(c):
+    """单元格的值；显示成百分比的数字乘 100 加 %，小数位不按格式截断。"""
+    v = getattr(c, 'value', None)
+    fmt = getattr(c, 'number_format', None)
+    if fmt and isinstance(v, (int, float)) and not isinstance(v, bool) and is_percent(fmt, v):
+        return cell_str(float(f'{v * 100:.15g}')) + '%'
+    return v
+
+
+def xlsx_uncached(f):
+    """真正没有计算结果的公式格，{表名: {坐标}}。程序生成、没在 Excel 里保存过的文件只有公式没有结果；
+    结果是空字符串的公式（t="str" 加空的 <v/>）是算过的，不算在内。"""
+    import xml.etree.ElementTree as ET
+    local = lambda el: el.tag.rsplit('}', 1)[-1]
+    out = {}
+    with zipfile.ZipFile(f) as z:
+        names = set(z.namelist())
+        rels = {r.get('Id'): r.get('Target', '') for r in ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))}
+        for sh in ET.fromstring(z.read('xl/workbook.xml')).iter():
+            if local(sh) != 'sheet':
+                continue
+            rid = next((v for k, v in sh.attrib.items() if k.endswith('}id')), None)
+            t = rels.get(rid, '')
+            path = t.lstrip('/') if t.startswith('/') else 'xl/' + t
+            if path not in names:
+                continue
+            data = z.read(path)
+            if not re.search(rb'<(?:\w+:)?f[\s>/]', data):
+                continue
+            for _, el in ET.iterparse(z.open(path)):
+                if local(el) != 'c':
+                    continue
+                kids = {local(k): k for k in el}
+                v = kids.get('v')
+                if 'f' in kids and (v is None or not v.text) and el.get('t') != 'str' and el.get('r'):
+                    out.setdefault(sh.get('name'), set()).add(el.get('r'))
+                el.clear()
+    return out
+
+
+W_NS = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+PAGE_ONLY = re.compile(r'(?i)\b(?:page|of)\b|[\s\d/\-–—－·|第页共]')
+
+
+def docx_header_footer(z):
+    """页眉页脚里有实际内容的行。空的、只剩页码的、和前面重复的都不要。"""
+    import xml.etree.ElementTree as ET
+
+    def ptext(p):
+        parts = []
+
+        def walk(el):
+            for ch in el:
+                if ch.tag in (W_NS + 'p', W_NS + 'pPr', W_NS + 'rPr'):  # 文本框里的段落单独算；pPr 里的 tab 是制表位定义
+                    continue
+                if ch.tag == W_NS + 't':
+                    parts.append(ch.text or '')
+                elif ch.tag in (W_NS + 'tab', W_NS + 'br', W_NS + 'cr'):
+                    parts.append(' ')  # 页眉常用制表位分左中右三栏，不换成空格就粘在一起
+                else:
+                    walk(ch)
+        walk(p)
+        return ' '.join(''.join(parts).split())
+
+    found = {'页眉': [], '页脚': []}
+    parts = []
+    for n in z.namelist():
+        m = re.fullmatch(r'word/(header|footer)(\d*)\.xml', n)
+        if m:
+            parts.append((m.group(1), int(m.group(2) or 0), n))
+    seen = set()
+    for kind, _, n in sorted(parts):
+        for p in ET.fromstring(z.read(n)).iter(W_NS + 'p'):
+            t = ptext(p)
+            rest = PAGE_ONLY.sub('', t)
+            if rest and not re.fullmatch(r'(?i)x{0,3}(?:ix|iv|v?i{0,3})', rest) and t not in seen:  # i 到 xxxix 是目录页的罗马数字页码；CV、ID 这类不算
+                seen.add(t)
+                found['页眉' if kind == 'header' else '页脚'].append(t)
+    return found
+
+
+def keep_big(per):
+    """per：{页码: 这页上大图的标识集合}。不少于 4 页时，一半以上页面都有的同一张图是模板底图或水印，不算。"""
+    from collections import Counter
+    bg = set()
+    if len(per) >= 4:
+        cnt = Counter(x for s in per.values() for x in s)
+        bg = {x for x, c in cnt.items() if c * 2 >= len(per)}
+    return [i for i in sorted(per) if per[i] - bg]
+
+
+def pdf_big_images(f, lo, hi):
+    """第 lo 到 hi 页里，有占页面八分之一以上的图片的页码。
+    用 pdfimages 而不是 PyMuPDF：几百页的文件 PyMuPDF 逐页查要十几秒，pdfimages 不到 0.1 秒。
+    图的显示大小 = 像素 ÷ 显示分辨率；被裁掉一部分的图会按整张算，偏大一点。"""
+    span = ['-f', str(lo), '-l', str(hi), f]
+
+    def out(cmd):  # 不用 run()：它出错时直接退出整个 peek，这里只是附加检查，出错就当没有
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace')
+        return r.stdout if r.returncode == 0 else ''
+
+    sizes = {int(m[1]): float(m[2]) * float(m[3]) for m in
+             re.finditer(r'Page\s+(\d+) size:\s+([\d.]+) x ([\d.]+)', out(['pdfinfo', *span]))}
+    per = {i: set() for i in range(lo, hi + 1)}
+    full = {i: set() for i in range(lo, hi + 1)}
+    for line in out(['pdfimages', '-list', *span]).splitlines()[2:]:
+        c = line.split()
+        if len(c) < 14 or c[2] != 'image' or not c[0].isdigit():  # smask、stencil 是图的遮罩，不另算
+            continue
+        try:
+            page, w, h, obj = int(c[0]), int(c[3]), int(c[4]), c[10]
+            xppi, yppi = float(c[12]), float(c[13])
+        except ValueError:  # 个别图的分辨率一栏是 -，跳过这一张，不影响后面的页
+            continue
+        area = sizes.get(page)
+        if page not in per or not area or xppi <= 0 or yppi <= 0:
+            continue
+        shown = min(w / xppi * 72 * h / yppi * 72, area)
+        key = obj if obj.isdigit() and obj != '0' else f'{page}-{c[1]}'  # 内嵌在页面里的图没有编号，按这一页独有算
+        if shown >= area * 0.85:
+            full[page].add(key)
+        elif shown * 8 >= area:
+            per[page].add(key)
+    # 一半以上页面都有铺满整页的图，是扫描件（做过文字识别的扫描图占页面 90% 到 100%），字已经从文字层读到了，
+    # 没有文字层的另有“几乎没有文字”的提示；只有零星几页铺满的，是课件里带标题的大截图，照样算
+    if not (len(per) >= 4 and sum(1 for s in full.values() if s) * 2 >= len(per)):
+        for i, s in full.items():
+            per[i] |= s
+    return keep_big(per)
+
+
+def pptx_big_images(prs, slides, lo, hi):
+    """第 lo 到 hi 页里，有占幻灯片八分之一以上的图片的页码。"""
+    area = (prs.slide_width or 0) * (prs.slide_height or 0)
+    if not area:
+        return []
+
+    def pics(shapes):
+        for sh in shapes:
+            if hasattr(sh, 'shapes'):
+                yield from pics(sh.shapes)
+                continue
+            try:
+                img = sh.image
+            except Exception:
+                continue
+            if sh.width and sh.height and sh.width * sh.height * 8 >= area:
+                yield img.sha1
+
+    return keep_big({i: set(pics(slides[i - 1].shapes)) for i in range(lo, hi + 1)})
+
+
+A_NS = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+DGM_URI = 'http://schemas.openxmlformats.org/drawingml/2006/diagram'
+
+
+def smartart_text(sh):
+    """SmartArt 的文字存在单独的数据部件里。同一段里的几截文字直接连起来（局部加粗会拆成几截），段落之间用 | 隔开。"""
+    import xml.etree.ElementTree as ET
+    rel = sh._element.find(f'.//{{{DGM_URI}}}relIds')
+    rid = next(v for k, v in rel.attrib.items() if k.endswith('}dm'))
+    root = ET.fromstring(sh.part.related_part(rid).blob)
+    paras = [''.join(t.text or '' for t in p.iter(A_NS + 't')).strip() for p in root.iter(A_NS + 'p')]
+    return ' | '.join(p for p in paras if p)
+
+
+def pptx_texts(shapes, odd=None):
+    """odd：传一个列表进来，遇到读不出内容的嵌入对象、新版图表时往里放一个记号。"""
+    A = A_NS + 't'
+    C = '{http://schemas.openxmlformats.org/drawingml/2006/chart}'
+    for sh in shapes:
+        if hasattr(sh, 'shapes'):  # 组合形状，里面还有形状
+            yield from pptx_texts(sh.shapes, odd)
+        elif getattr(sh, 'has_text_frame', False):
+            yield from (p.text for p in sh.text_frame.paragraphs)
+        elif getattr(sh, 'has_table', False):
+            yield from ('\t'.join(c.text for c in row.cells) for row in sh.table.rows)
+        elif getattr(sh, 'has_chart', False):
+            try:
+                el = sh.chart._chartSpace
+                words = [t.text for t in el.iter(A) if t.text]
+                for cache in el.iter(C + 'strCache'):
+                    words += [v.text for v in cache.iter(C + 'v') if v.text]
+                words = list(dict.fromkeys(words))
+                if words:
+                    yield '图表：' + ' | '.join(words)
+            except Exception:
+                yield '图表：（里面的文字读不出来）'
+        elif sh._element.tag.endswith('}graphicFrame'):
+            gd = sh._element.find(f'.//{A_NS}graphicData')
+            if gd is not None and gd.get('uri') == DGM_URI:
+                try:
+                    t = smartart_text(sh)
+                except Exception:
+                    t = '（里面的文字读不出来）'
+                if t:
+                    yield '图示：' + t
+            elif odd is not None:  # 嵌入的 Excel、OLE 对象，以及瀑布图、漏斗图这类新版图表
+                odd.append(1)
+
+
+def doc_lines(f, pages=None, formulas=False, plain=False):
+    """逐行给出 (分区名, 行号, 文字)。PDF 和 PPT 的分区是页，表格的分区是工作表。"""
+    e = ext_of(need(f))
+    head = open(f, 'rb').read(4096)
+    if e == '.xls' and head.startswith(b'PK'):
+        e = '.xlsx'  # 扩展名是 xls，里面其实是新格式
+    elif e == '.xls' and not head.startswith(b'\xd0\xcf\x11\xe0') and b'\x00' not in head:
+        # 有些系统导出的“xls”其实是网页表格、Excel 2003 的 XML 表格或制表符分隔的文本
+        e = ('.xmlss' if b'urn:schemas-microsoft-com:office:spreadsheet' in head
+             else '.html' if head.removeprefix(b'\xef\xbb\xbf').lstrip().startswith(b'<') else '.txt')
+    if e == '.pdf':
+        lo, hi = page_range(pages, pdf_pages(f))
+        txt = run(['pdftotext', '-layout', '-f', str(lo), '-l', str(hi), f, '-']).stdout.translate(RADICALS)
+        thin = []
+        for i, pg in enumerate(txt.split('\f')[:hi - lo + 1]):
+            if len(re.sub(r'\s', '', pg)) < 20:  # 扫描软件常在每页留一行水印或页码，所以按字数而不是按有没有字判断
+                thin.append(lo + i)
+            for j, line in enumerate(pg.rstrip('\n').split('\n'), 1):
+                yield f'p{lo + i}', j, line.rstrip()
+        if thin:
+            NOTES.append(f'第 {spans(thin)} 页几乎没有文字（每页不到 20 个字，共 {len(thin)} 页），可能是扫描件或主要是图片，图里的字读不到也搜不到；这些页用 peek page 或 peek sheet 看图')
+        try:
+            big = [i for i in pdf_big_images(f, lo, hi) if i not in thin]
+        except Exception:
+            big = []
+        if big:
+            NOTES.append(f'第 {spans(big)} 页有大图，图里的字读不到也搜不到；用 peek page 看图')
+    elif e in ('.xlsx', '.xlsm'):
+        import openpyxl
+        from openpyxl.utils import get_column_letter
+        with zipfile.ZipFile(f) as z:
+            noted = any(n.startswith('xl/comments') for n in z.namelist())
+        # 传文件对象：传文件名的话 openpyxl 会因为扩展名是 .xls 拒绝打开。批注只有完整模式读得到
+        wb = openpyxl.load_workbook(open(f, 'rb'), read_only=not noted, data_only=not formulas)
+        sheet_ok(wb.sheetnames, pages)
+        try:
+            raw = {} if formulas else xlsx_uncached(f)
+        except Exception:
+            raw = {}
+        wbf = openpyxl.load_workbook(open(f, 'rb'), read_only=not noted, data_only=False) if raw else None
+        uncached = 0
+        for ws in wb.worksheets:
+            if pages and pages not in ws.title:
+                continue
+            sec = ws.title + ('（隐藏的表）' if getattr(ws, 'sheet_state', 'visible') != 'visible' else '')
+            todo = raw.get(ws.title, set())
+            wsf = wbf[ws.title] if todo else None
+
+            def vals(row, frow, r):
+                nonlocal uncached
+                out = []
+                for k, c in enumerate(row):
+                    coord = f'{get_column_letter(k + 1)}{r}'
+                    if coord in todo and getattr(c, 'value', None) is None:
+                        fc = frow[k] if frow is not None and k < len(frow) else (wsf[coord] if wsf is not None else None)
+                        fv = getattr(fc, 'value', None)
+                        if fv is not None:
+                            uncached += 1
+                            out.append(f'{cell_str(fv)}（未计算）')
+                            continue
+                    out.append(xl_value(c))
+                return out
+
+            if not noted:
+                ws.reset_dimensions()  # 有些系统导出的表把范围错写成 A1，照它读只能读到一个格子
+                frows = None
+                if wsf is not None:
+                    wsf.reset_dimensions()
+                    frows = wsf.iter_rows()
+                for r, row in enumerate(ws.iter_rows(), 1):
+                    frow = next(frows, None) if frows is not None else None
+                    line = row_str(vals(row, frow, r))
+                    if line:
+                        yield sec, r, line
+            else:
+                for r, row in enumerate(ws.iter_rows(), 1):
+                    line = row_str(vals(row, None, r))
+                    if line:
+                        yield sec, r, line
+                    for c in row:
+                        if c.comment:
+                            yield sec, r, f'【批注 {c.coordinate}】' + ' '.join(str(c.comment.text).split())
+        if uncached:
+            NOTES.append(f'有 {uncached} 个公式格没有计算结果（文件可能是程序生成后没在 Excel 里打开保存过），'
+                         '显示的是公式本身，后面标了“（未计算）”')
+    elif e == '.xls':
+        import xlrd
+        wb = xlrd.open_workbook(f)
+        sheet_ok(wb.sheet_names(), pages)
+        for sh in wb.sheets():
+            if pages and pages not in sh.name:
+                continue
+            sec = sh.name + ('（隐藏的表）' if sh.visibility else '')
+            for r in range(sh.nrows):
+                vals = []
+                for c in sh.row(r):
+                    v = c.value
+                    if c.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            v = xlrd.xldate_as_datetime(v, wb.datemode)
+                        except Exception:
+                            pass
+                    elif c.ctype == xlrd.XL_CELL_BOOLEAN:
+                        v = bool(v)
+                    elif c.ctype == xlrd.XL_CELL_ERROR:
+                        v = '#错误'
+                    vals.append(v)
+                line = row_str(vals)
+                if line:
+                    yield sec, r + 1, line
+    elif e == '.xmlss':
+        import xml.etree.ElementTree as ET
+        S = '{urn:schemas-microsoft-com:office:spreadsheet}'
+        sheets = list(ET.parse(f).getroot().iter(S + 'Worksheet'))
+        sheet_ok([ws.get(S + 'Name', '') for ws in sheets], pages)
+        for ws in sheets:
+            name = ws.get(S + 'Name', '')
+            if pages and pages not in name:
+                continue
+            r = 0
+            for row in ws.iter(S + 'Row'):
+                r, vals = int(row.get(S + 'Index') or r + 1), []
+                for c in row.iter(S + 'Cell'):  # 空格子不写出来，靠 Index 跳列
+                    vals += [''] * (int(c.get(S + 'Index') or len(vals) + 1) - 1 - len(vals))
+                    d = c.find(S + 'Data')
+                    vals += [''.join(d.itertext()) if d is not None else ''] + [''] * int(c.get(S + 'MergeAcross') or 0)
+                line = row_str(vals)
+                if line:
+                    yield name, r, line
+    elif e == '.pptx':
+        from pptx import Presentation
+        prs = Presentation(f)
+        slides = list(prs.slides)
+        lo, hi = page_range(pages, len(slides))
+        odd_pages = []
+        try:
+            big = pptx_big_images(prs, slides, lo, hi)
+        except Exception:
+            big = []
+        if big:
+            NOTES.append(f'第 {spans(big)} 页有大图，图里的字读不到也搜不到；要看图可以先把 PPT 导出成 PDF，再用 peek page')
+        for i, sl in enumerate(slides, 1):
+            if not lo <= i <= hi:
+                continue
+            sec, n, odd = f'第{i}页' + ('（隐藏页）' if sl._element.get('show') == '0' else ''), 0, []
+            for t in pptx_texts(sl.shapes, odd):
+                if t.strip():
+                    n += 1
+                    yield sec, n, t
+            if odd:
+                odd_pages.append(i)
+            if sl.has_notes_slide and sl.notes_slide.notes_text_frame.text.strip():
+                for t in sl.notes_slide.notes_text_frame.text.split('\n'):
+                    n += 1
+                    yield sec, n, '备注：' + t
+        if odd_pages:
+            NOTES.append(f'第 {spans(odd_pages)} 页有嵌入对象或新版图表（瀑布图、漏斗图这类），里面的内容读不到也搜不到')
+    else:
+        if pages:
+            die('-p 只对 PDF、PPT 和表格有用；这种文件用 --head 限行数，或用 peek grep 搜关键词')
+        pre, extra = [], []
+        if e == '.docx':
+            # -s 才会带上文档大标题；搜索用纯文本，不然加粗和转义符号会把一句话拆开
+            txt = run(['pandoc', '-f', 'docx', '-t', 'plain' if plain else 'gfm', '--wrap=none', '-s', f]).stdout
+            with zipfile.ZipFile(f) as z:
+                try:
+                    hf = docx_header_footer(z)
+                except Exception:
+                    hf = {'页眉': [], '页脚': []}
+                pre = [('页眉', k, t) for k, t in enumerate(hf['页眉'], 1)]
+                extra = [('页脚', k, t) for k, t in enumerate(hf['页脚'], 1)]
+                if 'word/comments.xml' in z.namelist():
+                    import xml.etree.ElementTree as ET
+                    W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+                    for k, c in enumerate(ET.fromstring(z.read('word/comments.xml')).iter(W + 'comment'), 1):
+                        extra.append(('批注', k, f"{c.get(W + 'author') or '?'}：" + ''.join(t.text or '' for t in c.iter(W + 't'))))
+        elif e in ('.html', '.htm'):
+            txt = run(['pandoc', '-f', 'html', '-t', 'plain', '--wrap=none'], input=read_text_file(f, e)).stdout  # pandoc 只认 UTF-8，先认编码
+        elif e in ('.doc', '.rtf', '.odt', '.pages'):
+            txt = run(['textutil', '-convert', 'txt', '-stdout', f]).stdout
+            txt = txt.replace('\x07\x07', '\n').replace('\x07', '\t')  # 旧版 Word 的表格：单元格之间是个看不见的控制字符
+        else:
+            txt = read_text_file(f, e)
+        yield from pre
+        for j, line in enumerate(txt.split('\n'), 1):
+            yield '', j, line
+        yield from extra
+
+
+def print_notes():
+    for n in dict.fromkeys(NOTES):
+        print(f'[注意] {n}')
+
+
+def cmd_text(a):
+    table = ext_of(a.file) in TABLE_EXT
+    cap = None if a.all else TEXT_CAP
+    if a.head is not None and a.head < 1:
+        die('--head 要写 1 或更大的数')
+    cur, n, used, total, cut, left, skipped = None, 0, 0, 0, False, {}, {}
+    for sec, ln, line in doc_lines(a.file, a.pages, a.formulas):
+        if sec != cur:
+            # 正文的分区名是空的；前面有页眉这类有名字的分区时，正文也要有个标题，不然看着像接在页眉里
+            if (sec or cur) and not cut:
+                print(f'\n--- {sec or "正文"} ---')
+            cur, n = sec, 0
+        n += 1
+        if a.head and n > a.head:
+            if not cut:  # 已经被 6 万字上限截掉的部分另有提示，这里不重复算
+                skipped[sec] = skipped.get(sec, 0) + 1
+            continue
+        out = f'{ln}\t{line}' if table else line
+        total += len(out) + 1
+        if cap and len(out) > cap:  # 一行就超过上限（整段没换行的长文、压成一行的 json）时只显示开头，不然这一行和后面的都看不到
+            NOTES.append(f'{sec + " " if sec else ""}第 {ln} 行有 {len(out)} 字，只显示了开头 2000 字；这一行里的内容用 peek grep 搜，或加 --all 看全文')
+            out = out[:2000] + '…'
+        if cap and (cut or used + len(out) > cap):
+            cut = True
+            left[sec] = left.get(sec, 0) + len(out) + 1
+            continue
+        print(out)
+        used += len(out) + 1
+    if cut:
+        rest = '、'.join(f'{s}（约 {c} 字）' for s, c in list(left.items())[:15] if s)
+        NOTES.append(f'全文约 {total} 字，只显示了前 {used} 字' + (f'；没显示完的部分：{rest}' if rest else '')
+                     + '。用 -p 选页码或表名、--head 限每节行数、peek grep 搜关键词来缩小范围；确实要全文再加 --all')
+    if skipped:
+        lst = '、'.join(f'{s or "正文"} {c} 行' for s, c in list(skipped.items())[:15])
+        NOTES.append(f'每节只显示了前 {a.head} 行，后面没显示的：{lst}'
+                     + (f' 等共 {len(skipped)} 节' if len(skipped) > 15 else '') + '；要看更多就调大 --head 或去掉它')
+    print_notes()
+
+
+def cmd_grep(a):
+    flags = re.I if a.ignore_case else 0
+    pat = re.compile(a.pattern, flags)
+    rows = list(doc_lines(a.file, a.pages, plain=True))
+    hits = [i for i, r in enumerate(rows) if pat.search(r[2])]
+    shown, last = 0, -2
+    for i in hits:
+        lo, hi = max(0, i - a.context), min(len(rows), i + a.context + 1)
+        if a.context and lo > last + 1:
+            print('--')
+        for k in range(max(lo, last + 1), hi):
+            if rows[k][0] != rows[i][0]:
+                continue
+            sec, ln, line = rows[k]
+            line = line.strip()
+            if len(line) > 400:  # 长行只显示命中位置前后的一段
+                m = pat.search(line) if k == i else None
+                s = max(0, m.start() - 150) if m else 0
+                line = ('…' if s else '') + line[s:s + 400] + '…'
+            print(f'{sec + ":" if sec else ""}{ln}{":" if k == i else "-"} {line}')
+        last = hi - 1
+        shown += 1
+        if shown >= a.max:
+            print(f'（只显示前 {a.max} 处，共 {len(hits)} 处；加 -m 调大）')
+            break
+    # PDF 里一句话常被换行拆开，汉字和数字之间也常被多塞空格；去掉空白再搜一遍，补上按原样搜不到的
+    loose, found = re.sub(r'\\s[*+?]?|\s+', '', a.pattern), []
+    try:
+        lp = re.compile(loose, flags) if loose else None
+    except re.error:
+        lp = None
+    if lp:
+        by, done = {}, set(hits)
+        for k, (sec, _, line) in enumerate(rows):
+            by.setdefault(sec, []).append((k, re.sub(r'\s+', '', line)))
+        for sec, parts in by.items():
+            starts, text = [], ''
+            for _, p in parts:
+                starts.append(len(text))
+                text += p
+            for m in lp.finditer(text):
+                k1 = parts[bisect.bisect_right(starts, m.start()) - 1][0]
+                k2 = parts[bisect.bisect_right(starts, max(m.start(), m.end() - 1)) - 1][0]
+                if k2 - k1 <= 3 and (k1 != k2 or k1 not in done):  # 跨了很多行的是 .* 这类通配吃出来的，不是被拆开的词
+                    found.append((sec, rows[k1][1], rows[k2][1], text[max(0, m.start() - 30):m.end() + 30]))
+    if found:
+        print(('按原样搜没有匹配。去掉空白和换行后搜到下面这些' if not hits else f'\n另有 {len(found)} 处按原样搜不到，去掉空白和换行后才搜到')
+              + '（原文里这几个字被换行或空格隔开了）：')
+        for sec, l1, l2, snip in found[:a.max]:
+            print(f'{sec + ":" if sec else ""}{l1}{"-" + str(l2) if l2 != l1 else ""}: …{snip}…')
+    elif not hits:
+        print('没有匹配')
+    print_notes()
+    if not hits and not found:
+        sys.exit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog='peek', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('info'); p.add_argument('files', nargs='+'); p.set_defaults(fn=cmd_info)
+    p = sub.add_parser('fit'); p.add_argument('img'); p.add_argument('max', nargs='?', type=int, default=1600); p.set_defaults(fn=cmd_fit)
+    p = sub.add_parser('zoom'); p.add_argument('img'); p.add_argument('box', nargs=4, type=float, metavar=('X', 'Y', 'W', 'H'))
+    p.add_argument('scale', nargs='?', type=float, default=3); p.set_defaults(fn=cmd_zoom)
+    p = sub.add_parser('sheet'); p.add_argument('src', nargs='+')
+    p.add_argument('-f', dest='start'); p.add_argument('-t', dest='to'); p.add_argument('-n', type=int); p.add_argument('-e', dest='every')
+    p.add_argument('-c', dest='cols', type=int); p.add_argument('-w', dest='width', type=int); p.add_argument('-p', dest='pages'); p.set_defaults(fn=cmd_sheet)
+    p = sub.add_parser('frame'); p.add_argument('video'); p.add_argument('times', nargs='+'); p.add_argument('-w', dest='width', type=int); p.set_defaults(fn=cmd_frame)
+    p = sub.add_parser('page'); p.add_argument('pdf'); p.add_argument('pages', nargs='+', type=int); p.add_argument('-r', dest='dpi', type=int, default=150); p.set_defaults(fn=cmd_page)
+    p = sub.add_parser('loud'); p.add_argument('files', nargs='+'); p.set_defaults(fn=cmd_loud)
+    p = sub.add_parser('text'); p.add_argument('file'); p.add_argument('-p', dest='pages'); p.add_argument('--head', type=int)
+    p.add_argument('--formulas', action='store_true'); p.add_argument('--all', action='store_true'); p.set_defaults(fn=cmd_text)
+    p = sub.add_parser('grep'); p.add_argument('file'); p.add_argument('pattern'); p.add_argument('-C', dest='context', type=int, default=0)
+    p.add_argument('-p', dest='pages'); p.add_argument('-m', dest='max', type=int, default=60)
+    p.add_argument('-i', '--ignore-case', action='store_true'); p.set_defaults(fn=cmd_grep)
+    a = ap.parse_args()
+    try:
+        a.fn(a)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except Exception as ex:  # 坏文件之类的，给一句人话，不甩一屏报错堆栈
+        if os.environ.get('PEEK_DEBUG'):
+            raise
+        die(f'{type(ex).__name__}：{str(ex)[:300]}')
+
+
+if __name__ == '__main__':
+    main()
