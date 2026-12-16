@@ -75,6 +75,9 @@ sess grep "锁文件哈希" --sub
 # 查看某场会话中命中处的前后 2 条上下文（支持前缀短 ID 或子代理 ID）
 sess show bbbb2222 -g "refresh_token" -C 2 --tools
 
+# 多词下钻时，每个 -g 独立匹配，显示命中任一正则的消息和上下文
+sess show bbbb2222 -g 'refresh_token' -g '(?i)timeout'
+
 # 检索 Codex 的 .jsonl.zst 压缩归档（首次先建正文缓存）
 sess codex-build
 sess grep "schema" -s codex
