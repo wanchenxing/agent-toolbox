@@ -1,5 +1,5 @@
 # Core media & document dependencies (install only what your chosen tools need)
-# sess: stdlib only for Claude Code & Antigravity; zstandard needed for Codex .jsonl.zst archives
+# sess: only needed for Codex .jsonl.zst when compression.zstd is unavailable
 zstandard>=0.22.0
 
 # peek / vkit / dkit image & document processing

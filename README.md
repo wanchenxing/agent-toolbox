@@ -40,7 +40,7 @@ cd agent-toolbox
 ./install.sh
 ```
 
-按需安装依赖（只用 `sess` 处理 Claude/Antigravity 时零第三方依赖）：
+`sess` 读取 Claude Code、Antigravity 和 Codex 明文记录只需 Python 标准库。解压 Codex 的 `.jsonl.zst` 时优先使用 Python 3.14+ 的 `compression.zstd`，缺少该模块时可运行 `python3 -m pip install zstandard`。
 
 ```bash
 # Python 依赖（按需安装）
@@ -59,7 +59,7 @@ brew install ffmpeg poppler pandoc
 ### 1. `sess` — 翻看本地 Agent 会话历史
 
 ```bash
-# 列出最近 7 天 Claude Code + Antigravity 的会话（跳过无真人发言的定时任务）
+# 列出最近 7 天 Claude Code、Antigravity 和 Codex 的会话（跳过无真人发言的定时任务）
 sess list
 
 # 正则全文搜最近 30 天正文（自动折叠分叉重复，并输出下钻命令）
@@ -78,9 +78,9 @@ sess show bbbb2222 -g "refresh_token" -C 2 --tools
 # 多词下钻时，每个 -g 独立匹配，显示命中任一正则的消息和上下文
 sess show bbbb2222 -g 'refresh_token' -g '(?i)timeout'
 
-# 检索 Codex 的 .jsonl.zst 压缩归档（首次先建正文缓存）
-sess codex-build
+# 只查 Codex，默认最近 30 天，查全部历史再加 -a
 sess grep "schema" -s codex
+sess grep "schema" -s codex -a
 ```
 
 典型 `sess grep` 输出形态（自动折叠分叉重复 + 引导二次下钻）：
@@ -96,7 +96,14 @@ sess grep "schema" -s codex
 扫了全部 2 场，1 场有命中，另有 1 场分叉会话含同样的内容
 ```
 
-路径环境变量（用于自定义数据目录或测试隔离）：`SESS_CLAUDE_ROOT`、`SESS_ANTI_ROOT`、`SESS_CODEX_ROOT`、`SESS_CODEX_CACHE`。
+`list`、`grep` 和 `show` 默认查三个平台。用 `-s claude`、`-s anti` 或 `-s codex` 限定来源。`list` 和 `grep` 按会话最近活动时间筛选，分别默认 7 天和 30 天。用 `-d 天数` 调整范围，`-a` 不限时间。`show` 按 ID 查找，不受时间限制。
+
+**Codex 缓存与升级**
+
+- 第一次查询 Codex 时，`sess` 从 `sessions/` 和 `archived_sessions/` 下的 `.jsonl`、`.jsonl.zst` 提取正文。历史记录较多时首次查询会慢一些。之后按文件路径、修改时间和大小复用缓存，只重新解析新增或变化的文件。需要全量重建时运行 `sess codex-build`。
+- 缓存默认保存在 `~/.cache/sess/codex.sqlite3`，包含可读的会话正文。命令和输出按需从原记录读取。请保留原记录。升级时会从原记录重建，旧版 `codex.jsonl` 保持原样。
+- 可用 `SESS_CLAUDE_ROOT`、`SESS_ANTI_ROOT`、`SESS_CODEX_ROOT` 自定义数据目录，用 `SESS_CODEX_CACHE` 指定缓存文件。如果该变量指向已有的旧版 JSONL 缓存，新文件名会追加 `.sqlite3`。
+- 没有解压库时会提示并跳过需要解压的记录，其他来源和明文仍可查询。缓存目录不可写时，当次查询仍会读取原记录。
 
 ### 2. `peek` — 看图、看视频、看文档、量响度
 

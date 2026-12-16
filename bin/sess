@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""sess — 翻 Claude Code、Antigravity 和 Codex 的本地会话记录（只读）。
+"""sess — 翻 Claude Code、Antigravity 和 Codex 的本地会话记录（原始记录只读）。
 
   sess list [-d 天数=7 | -a] [-k 关键词]  最近的会话：时间、来源、id、标题、目录、第一句话
   sess grep 正则 [正则 …] [-d 天数=30 | -a] [-r user|ai|tool|all] [-n 条数=40] [-w 片段宽=160] [-i] [--sub]
@@ -9,17 +9,21 @@
   sess show ID [-r user|ai|all] [--tools] [--tail N] [-w 每段最多字数] [-g 正则 …] [-C 条数=2] [-i]
                                        导出一场对话的正文；ID 写前几位即可，子代理的 ID 也行
                                        -g 可重复，显示命中任一正则的条目和前后各 -C 条
-  -a 不限时间。三个子命令都能加 -s claude|anti 只看一边，默认同时扫 Claude 和 Antigravity。
-  -s codex 查 Codex 归档记录（默认不限时间，加 -d 才限）。首次需先运行 sess codex-build，
-  把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存；Codex 内部的安全审批子代理不收录。
+  -a 不限时间。三个子命令默认查三个平台，-s claude|anti|codex 只看指定平台。
+  Codex 的明文和压缩记录自动增量缓存，内部安全审批子代理不收录。
+  读取 .jsonl.zst 需要 Python 3.14+ 的 compression.zstd 或第三方库 zstandard。
+  sess codex-build                     手动重建 Codex 正文缓存，日常无须运行
 """
-import argparse, datetime, glob, heapq, io, json, os, re, shlex, sqlite3, sys, time
+import argparse, datetime, glob, heapq, json, os, re, shlex, sqlite3, sys, time
 from collections import Counter
+from contextlib import closing
+from functools import cache
+from pathlib import Path
 
 ROOT = os.path.expanduser(os.environ.get('SESS_CLAUDE_ROOT', '~/.claude/projects'))
 ANTI = os.path.expanduser(os.environ.get('SESS_ANTI_ROOT', '~/.gemini/antigravity'))
 CODEX = os.path.expanduser(os.environ.get('SESS_CODEX_ROOT', '~/.codex'))
-CODEX_CACHE = os.path.expanduser(os.environ.get('SESS_CODEX_CACHE', '~/.cache/sess/codex.jsonl'))
+CODEX_CACHE = os.path.expanduser(os.environ.get('SESS_CODEX_CACHE', '~/.cache/sess/codex.sqlite3'))
 SRC_NAME = {'claude': 'Claude', 'anti': 'Antigravity', 'codex': 'Codex'}
 SYS_TAGS = r'system-reminder|task-notification|command-[a-z]+|local-command-[a-z]+|scheduled-task|bash-[a-z]+|side-sessions-event|ci-monitor-event|agent-message|cross-session-message'
 SYS_BLOCK = re.compile(rf'<({SYS_TAGS})\b[^>]*>.*?</\1>\s*', re.S)
@@ -166,17 +170,36 @@ def codex_user(t):
     return '' if t.startswith(('<', 'data:image', '# AGENTS.md')) else t.strip()
 
 
+try:
+    from compression import zstd  # Python 3.14+
+except ImportError:
+    try:
+        import zstandard as zstd
+    except ImportError:
+        zstd = None
+
+
+CODEX_READ_ERRORS = (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError)
+if zstd is not None:
+    CODEX_READ_ERRORS += (zstd.ZstdError,)
+
+
 def codex_read(path, tools=False):
     """读一个 Codex 记录文件，返回 (会话信息, [(角色, 时间, 文字)])；Codex 内部的安全审批子代理返回 (None, [])。
     子代理的记录开头复制了一段主会话的历史，按序号从 subagent_history_start_ordinal 起算才是它自己的。"""
-    import zstandard
     meta, rows, start, me, boss = None, [], 0, '/root', None
-    with open(path, 'rb') as fh:
-        for raw in io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(fh), encoding='utf-8', errors='replace'):
+    opener = zstd.open if path.endswith('.zst') else open
+    with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
+        for raw in fh:
             if meta is None:
                 if '"session_meta"' not in raw:
                     continue
-                p = json.loads(raw)['payload']
+                record = json.loads(raw)
+                if record.get('type') != 'session_meta':
+                    continue
+                p = record['payload']
+                if not isinstance(p.get('id'), str) or not p['id']:
+                    raise ValueError('session_meta 缺少会话 ID')
                 src = p.get('source')
                 sub = (src or {}).get('subagent') if isinstance(src, dict) else None
                 if isinstance(sub, dict) and 'other' in sub:
@@ -184,13 +207,18 @@ def codex_read(path, tools=False):
                 me = p.get('agent_path') or '/root'
                 boss = me.rsplit('/', 1)[0] or '/root' if sub else None
                 start = p.get('subagent_history_start_ordinal') or 0
-                meta = {'id': p.get('id'), 'path': path, 'sub': bool(sub), 'parent': p.get('parent_thread_id') or '',
+                meta = {'id': p['id'], 'sub': bool(sub), 'parent': p.get('parent_thread_id') or '',
                         'nick': p.get('agent_nickname') or '', 'task': me.rsplit('/', 1)[-1] if sub else '', 'cwd': p.get('cwd') or ''}
                 continue
             if '"response_item"' not in raw:
                 continue
-            o = json.loads(raw)
-            if (o.get('ordinal') or 0) < start:
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                if raw.endswith('\n'):
+                    raise
+                break  # 正在追加的最后一行，下次按文件大小刷新
+            if o.get('type') != 'response_item' or (o.get('ordinal') or 0) < start:
                 continue
             p, ts = o.get('payload') or {}, o.get('timestamp')
             t = p.get('type')
@@ -218,12 +246,12 @@ def codex_read(path, tools=False):
                 s = out if isinstance(out, str) else '\n'.join(b.get('text') or '' for b in out or [] if isinstance(b, dict))
                 if s:
                     rows.append(('result', ts, s))
+    if meta is None:
+        raise ValueError('未找到 session_meta')
     return meta, rows
 
 
-def codex_build(a):
-    """把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存，后续按 -s codex 查询可直接读缓存。"""
-    t0, out, skipped = time.time(), {}, 0
+def codex_names():
     names = {}
     try:
         with open(f'{CODEX}/session_index.jsonl', encoding='utf-8') as fh:
@@ -235,31 +263,172 @@ def codex_build(a):
                     pass
     except OSError:
         pass
-    paths = glob.glob(f'{CODEX}/sessions/**/*.jsonl.zst', recursive=True) + glob.glob(f'{CODEX}/archived_sessions/**/*.jsonl.zst', recursive=True)
-    for i, path in enumerate(paths, 1):
-        meta, rows = codex_read(path)
-        if meta is None:
-            skipped += 1
-        elif meta['id'] in out:  # 长对话会分页续写到新文件里，ID 不变；几页合成一场
-            e = out[meta['id']]
-            e['paths'].append(path)
-            e['mtime'] = max(e['mtime'], os.path.getmtime(path))
-            e['rows'] = sorted(dict.fromkeys(map(tuple, e['rows'] + rows)), key=lambda r: r[1] or '')
+    return names
+
+
+def codex_paths():
+    """旧会话可能在原日期目录续写，不能按目录日期筛。压缩切换时优先用明文。"""
+    paths, errors = {}, []
+    for root in ('sessions', 'archived_sessions'):
+        base = os.path.abspath(os.path.join(CODEX, root))
+        if not os.path.isdir(base):
+            continue
+        for folder, _, files in os.walk(base, onerror=errors.append):
+            for name in files:
+                if not name.endswith(('.jsonl', '.jsonl.zst')):
+                    continue
+                path = os.path.join(folder, name)
+                key = path.removesuffix('.zst')
+                if path == key or key not in paths:
+                    paths[key] = path
+    for error in errors:
+        print(f'sess: Codex 目录读取不全：{error}', file=sys.stderr)
+    return sorted(paths.values()), errors
+
+
+def codex_page(path, tools=False):
+    """枚举后原件可能刚好切换了压缩格式。"""
+    alternate = path.removesuffix('.zst') if path.endswith('.zst') else path + '.zst'
+    for p in (path, alternate):
+        try:
+            st = os.stat(p)
+            if p.endswith('.zst') and zstd is None:
+                warn_zstd()
+                return None
+            meta, rows = codex_read(p, tools)
+            return p, st, meta, rows
+        except FileNotFoundError:
+            continue
+        except CODEX_READ_ERRORS as ex:
+            print(f'sess: 无法读取 {p}：{ex}', file=sys.stderr)
+            return None
+    print(f'sess: 记录已移动，重新查询可刷新路径：{path}', file=sys.stderr)
+    return None
+
+
+@cache
+def warn_zstd():
+    print('sess: 已跳过需要解压的 Codex 记录，请安装 zstandard 或使用带 compression.zstd 的 Python 3.14+', file=sys.stderr)
+
+
+def codex_cache_path():
+    path = Path(CODEX_CACHE).absolute()
+    # 升级时保留通过环境变量指定的旧 JSONL，另建同目录的 SQLite 文件。
+    if path.is_file():
+        with path.open('rb') as fh:
+            if fh.read(16).lstrip().startswith(b'{'):
+                return path.with_name(path.name + '.sqlite3')
+    return path
+
+
+def codex_saved(cache):
+    if not cache.exists():
+        return {}
+    with closing(sqlite3.connect(cache.as_uri() + '?mode=ro', uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sess_codex_pages'").fetchone():
+            return {}
+        return {path: (mtime, size, body) for path, mtime, size, body in
+                db.execute('SELECT path, mtime, size, body FROM sess_codex_pages')}
+
+
+def codex_save(cache, changed, obsolete, force):
+    """事务内提交，解析期间不占写锁。重建时也只替换本工具的页表数据。"""
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not cache.exists():
+        os.close(os.open(cache, os.O_CREAT | os.O_RDONLY, 0o600))
+    with closing(sqlite3.connect(cache)) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS sess_codex_pages(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, body TEXT)')
+        if force:
+            db.execute('DELETE FROM sess_codex_pages')
         else:
-            meta.pop('path')
-            meta.update(title=names.get(meta['id'], ''), paths=[path], mtime=os.path.getmtime(path), rows=sorted(rows, key=lambda r: r[1] or ''))
-            out[meta['id']] = meta
-        if i % 500 == 0:
+            db.executemany('DELETE FROM sess_codex_pages WHERE path=?', ((p,) for p in obsolete))
+        db.executemany('INSERT OR REPLACE INTO sess_codex_pages VALUES (?, ?, ?, ?)', changed)
+
+
+def codex_sorted(rows, paged):
+    if paged:
+        rows = list(dict.fromkeys(map(tuple, rows)))
+    rows.sort(key=lambda r: r[1] or '')
+    return rows
+
+
+def codex_refresh(force=False):
+    """按原文件路径、纳秒修改时间和大小复用正文。审批代理也记下签名，不缓存其内容。"""
+    paths, errors = codex_paths()
+    if not paths and not force and not os.path.isfile(CODEX_CACHE):
+        return {}, 0
+    old, changed, entries = {}, [], {}
+    names = codex_names()
+    skipped, failed = 0, len(errors)
+    try:
+        cache = codex_cache_path()
+        if not force:
+            old = codex_saved(cache)
+    except (OSError, sqlite3.Error) as ex:
+        if force:
+            sys.exit(f'sess: 无法读取缓存路径：{ex}')
+        print(f'sess: Codex 缓存不可用，改读原件：{ex}', file=sys.stderr)
+        cache = None
+    verbose = force or (not old and len(paths) > 100)
+    if verbose:
+        print(f'sess: 正在建立 Codex 正文缓存（{len(paths)} 个文件）', file=sys.stderr)
+    for i, path in enumerate(paths, 1):
+        if verbose and i % 500 == 0:
             print(f'  {i}/{len(paths)}', file=sys.stderr)
-    out = list(out.values())
-    os.makedirs(os.path.dirname(CODEX_CACHE), exist_ok=True)
-    with open(CODEX_CACHE + '.tmp', 'w', encoding='utf-8') as fh:
-        for e in out:
-            fh.write(json.dumps(e, ensure_ascii=False) + '\n')
-    os.replace(CODEX_CACHE + '.tmp', CODEX_CACHE)
-    subs = sum(e['sub'] for e in out)
-    print(f'Codex 缓存写好了：{CODEX_CACHE}（{os.path.getsize(CODEX_CACHE) / 1e6:.0f} MB）\n'
-          f'主会话 {len(out) - subs} 场，派出的子代理 {subs} 个；跳过内部安全审批子代理 {skipped} 个；用时 {time.time() - t0:.0f} 秒')
+        prev = old.pop(path, None)
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+        if not st or not prev or prev[:2] != (st.st_mtime_ns, st.st_size):
+            prev = None
+        if prev:
+            try:
+                meta, rows = json.loads(prev[2]) if prev[2] else (None, [])
+            except (TypeError, ValueError):
+                prev = None  # 单页缓存损坏，回读原件
+        if not prev:
+            result = codex_page(path)
+            if not result:
+                failed += 1
+                continue
+            path, st, meta, rows = result
+            body = json.dumps((meta, rows), ensure_ascii=False) if meta else None
+            changed.append((path, st.st_mtime_ns, st.st_size, body))
+        if not meta:
+            skipped += 1
+            continue
+        key = meta['id']
+        if key not in entries:
+            entries[key] = dict(meta, title=names.get(key, ''), paths=[], rows=[], mtime=0)
+        e = entries[key]
+        e['paths'].append(path)
+        e['mtime'] = max(e['mtime'], st.st_mtime)
+        e['rows'].extend(rows)
+    for e in entries.values():
+        e['rows'] = codex_sorted(e['rows'], len(e['paths']) > 1)
+    if force and failed:
+        sys.exit(f'sess: 有 {failed} 个文件或目录未能读取，保留原缓存')
+    # 同一缓存可以轮流查询不同的 SESS_CODEX_ROOT，只清理当前目录中已消失的文件。
+    roots = tuple(os.path.abspath(os.path.join(CODEX, d)) + os.sep for d in ('sessions', 'archived_sessions'))
+    obsolete = [p for p in old if p.startswith(roots)] if not errors else []
+    if cache and (changed or obsolete or force):
+        try:
+            codex_save(cache, changed, obsolete, force)
+        except (OSError, sqlite3.Error) as ex:
+            if force:
+                sys.exit(f'sess: 无法重建 Codex 缓存：{ex}')
+            print(f'sess: 无法保存增量，本次查询仍包含新记录：{ex}', file=sys.stderr)
+    return entries, skipped
+
+
+def codex_build(a):
+    t0 = time.monotonic()
+    out, skipped = codex_refresh(force=True)
+    subs = sum(e['sub'] for e in out.values())
+    path = codex_cache_path()
+    print(f'Codex 缓存写好了：{path}（{path.stat().st_size / 1e6:.0f} MB）\n'
+          f'主会话 {len(out) - subs} 场，派出的子代理 {subs} 个；跳过内部安全审批子代理 {skipped} 个；用时 {time.monotonic() - t0:.1f} 秒')
 
 
 _codex = None
@@ -268,11 +437,7 @@ _codex = None
 def codex():
     global _codex
     if _codex is None:
-        try:
-            with open(CODEX_CACHE, encoding='utf-8') as fh:
-                _codex = {e['id']: e for e in map(json.loads, fh)}
-        except FileNotFoundError:
-            sys.exit('sess: 还没有 Codex 的正文缓存，先运行一次 sess codex-build（一两分钟）')
+        _codex, _ = codex_refresh()
     return _codex
 
 
@@ -280,24 +445,17 @@ def cx(f):
     return codex()[f[6:]]
 
 
-def codex_note():
-    last = max((e['mtime'] for e in codex().values()), default=0)
-    if not last:
-        return ''
-    return f'（Codex 正文缓存最晚到 {datetime.datetime.fromtimestamp(last):%Y-%m-%d}；有新记录时运行 sess codex-build 更新）\n'
-
-
 def files(days, src=None, sub=False):
-    """[(修改时间, 路径, 来源)]，新的在前。sub 为真时带上子代理的对话。Codex 的“路径”写成 codex:ID，只在 src 为 codex 时给。"""
-    if src == 'codex':
-        return sorted(((e['mtime'], 'codex:' + k, 'codex') for k, e in codex().items()
-                       if (sub or not e['sub']) and (days is None or time.time() - e['mtime'] <= days * 86400)), reverse=True)
+    """[(修改时间, 路径, 来源)]，新的在前。sub 为真时带上子代理的对话。"""
     cands = []
+    out = []
+    if src in (None, 'codex'):
+        out.extend((e['mtime'], 'codex:' + k, 'codex') for k, e in codex().items()
+                   if (sub or not e['sub']) and (days is None or time.time() - e['mtime'] <= days * 86400))
     if src in (None, 'claude'):
         cands += [(f, 'claude') for f in glob.glob(ROOT + '/*/*.jsonl') + (claude_subs() if sub else [])]
     if src in (None, 'anti'):
         cands += [(f, 'anti') for f in anti_files(sub=sub)]
-    out = []
     for f, s in cands:
         m = os.path.getmtime(f)
         if days is None or time.time() - m <= days * 86400:
@@ -358,14 +516,21 @@ def anti_events(f, tools):
 
 
 def events(f, tools=False, src='claude'):
-    """逐条给出 (角色, 时间, 文字, 目录)。角色：title / user / claude（两边的 AI 回复都用这个）/ call / result。"""
+    """逐条给出 (角色, 时间, 文字, 目录)。角色：title / user / claude（三个平台的 AI 回复都用这个）/ call / result。"""
     if src == 'anti':
         yield from anti_events(f, tools)
         return
     if src == 'codex':
         e = cx(f)
         yield 'title', None, e['title'] or ' '.join(x for x in (e['nick'], e['task']) if x), None
-        rows = sorted((r for p in e['paths'] for r in codex_read(p, tools=True)[1]), key=lambda r: r[1] or '') if tools else e['rows']
+        rows = e['rows']
+        if tools:
+            rows = []
+            for path in e['paths']:
+                page = codex_page(path, tools=True)
+                if page:
+                    rows.extend(page[3])
+            rows = codex_sorted(rows, len(e['paths']) > 1)
         for role, ts, s in rows:
             yield role, ts, s, e['cwd']
         return
@@ -498,8 +663,6 @@ def recent(last_ts, mtime, days):
 
 def cmd_list(a):
     n, silent, rows = 0, 0, []
-    if a.src == 'codex':
-        print(codex_note())
     for m, f, src in files(a.days, a.src):
         title, users, cwds, last = '', [], Counter(), None
         for role, ts, s, cwd in events(f, src=src):
@@ -548,8 +711,6 @@ def cmd_grep(a):
     want = {'user': {'user'}, 'claude': AI_SIDE, 'ai': AI_SIDE, 'tool': {'call', 'result'}, 'all': text | {'call', 'result'}}.get(a.role, text)
     shown, scanned, seen = 0, 0, {}
     folded, forks = [], []
-    if a.src == 'codex':
-        print(codex_note(), end='')
     for m, f, src in files(a.days, a.src, a.sub):
         me, title, cand, last = sid(f, src) if is_sub(f, src) else short(sid(f, src), src), '', [], None
         for role, ts, s, _ in events(f, tools=bool(want & {'call', 'result'}), src=src):
@@ -597,7 +758,7 @@ def cmd_grep(a):
             print(f"  {d:%m-%d %H:%M} " if d else '  ', f'[{label(role, src, grep=True)}{words}]', snip)
             shown += 1
         jump = f"sess show {short(own_id(f, src), src)} {filters}" + (' -i' if a.ignore_case else '') \
-            + (' --tools' if any(h[1] in ('call', 'result') for h in hits) else '') + (' -s codex' if src == 'codex' else '')
+            + (' --tools' if any(h[1] in ('call', 'result') for h in hits) else '')
         more = f'这场还有 {len(hits) - a.per} 处；' if len(hits) > a.per else ''
         print(f'  （{more}看前后文：{jump}）')
     if forks:
@@ -611,7 +772,6 @@ def cmd_grep(a):
     if not shown:
         print(f'没有匹配（扫了{span} {scanned} 场' + ('' if want & {'call'} else '，只搜了用户和 AI 的正文；命令和命令输出加 -r all')
               + ('' if a.sub else '，子代理的对话加 --sub') + ('；更早的加 -d 天数或 -a' if a.days is not None else '') + part_note + '）'
-              + ('\nCodex 压缩归档默认不纳入日常扫描，需要的话加 -s codex' if a.src is None else '')
               + (f'\n空格连在一起是当成一整串去找的；要几个词都出现、不必挨着，分开写：sess grep {" ".join(map(shlex.quote, a.pattern[0].split()))}'
                  if not multi and len(a.pattern[0].split()) > 1 else ''))
         sys.exit(1)
@@ -646,7 +806,7 @@ def cmd_show(a):
         cands += [(f, 'claude') for f in glob.glob(f'{ROOT}/*/{a.id}*.jsonl') + claude_subs(a.id)]
     if a.src in (None, 'anti'):
         cands += [(f, 'anti') for f in anti_files(a.id, sub=True)]
-    if a.src == 'codex' or a.src is None and not cands and os.path.exists(CODEX_CACHE):  # 明确给了 ID，就不算干扰：另两边找不到时也去 Codex 里找
+    if a.src in (None, 'codex'):
         cands += [('codex:' + k, 'codex') for k in codex() if k.startswith(a.id)]
     if len(cands) != 1:
         sys.exit(f'sess: 找到 {len(cands)} 个以 {a.id} 开头的会话' + (''.join(f'\n  {SRC_NAME[s]}  {sid(f, s)}' for f, s in cands[:10])))
@@ -671,8 +831,6 @@ def cmd_show(a):
         e = cx(f)
         head += f"（{e['nick']}，任务 {e['task']}）" if e['sub'] else ''
     print(f'# {title or "（无标题）"}  {SRC_NAME[src]}  {head}\n')
-    if src == 'codex':
-        print(codex_note())
     kids = children(f, src)
     if kids:
         print('派出的子代理（用 sess show ID 打开）：')
@@ -720,9 +878,9 @@ def main():
     ap = argparse.ArgumentParser(prog='sess', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     def src_opt(p):
-        p.add_argument('-s', dest='src', choices=['claude', 'anti', 'codex'], help='只看一边，默认看 Claude 和 Antigravity；codex 查 Codex 归档缓存')
+        p.add_argument('-s', dest='src', choices=['claude', 'anti', 'codex'], help='只看指定平台，默认看 Claude、Antigravity 和 Codex')
     def days_opt(p, n):
-        p.add_argument('-d', dest='days', type=float, help=f'最近几天，默认 {n}；-s codex 时默认不限')
+        p.add_argument('-d', dest='days', type=float, help=f'最近几天，默认 {n}')
         p.add_argument('-a', dest='all', action='store_true', help='不限时间')
         p.set_defaults(days_default=n)
     p = sub.add_parser('list'); days_opt(p, 7); p.add_argument('-k', dest='keyword'); src_opt(p); p.set_defaults(fn=cmd_list)
@@ -736,10 +894,10 @@ def main():
     p.add_argument('-g', dest='grep', action='append', default=[], help='可重复，显示命中任一正则的条目和前后几条')
     p.add_argument('-C', dest='context', type=int, default=2, help='-g 时前后各带几条，默认 2')
     p.add_argument('-i', dest='ignore_case', action='store_true'); src_opt(p); p.set_defaults(fn=cmd_show)
-    p = sub.add_parser('codex-build', help='把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存'); p.set_defaults(fn=codex_build)
+    p = sub.add_parser('codex-build', help='手动重建 Codex 正文缓存，日常自动增量更新'); p.set_defaults(fn=codex_build)
     a = ap.parse_args()
     if 'days_default' in a:
-        a.days = None if a.all or (a.days is None and a.src == 'codex') else a.days if a.days is not None else a.days_default
+        a.days = None if a.all else a.days if a.days is not None else a.days_default
     try:
         a.fn(a)
     except BrokenPipeError:

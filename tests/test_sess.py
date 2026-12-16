@@ -57,7 +57,7 @@ class TestSessCLI(unittest.TestCase):
         self.claude_root = self.root / "claude"
         self.anti_root = self.root / "anti"
         self.codex_root = self.root / "codex"
-        self.codex_cache = self.root / "cache" / "codex.jsonl"
+        self.codex_cache = self.root / "cache #1" / "codex.sqlite3"
         self.env = {
             **os.environ,
             "SESS_CLAUDE_ROOT": str(self.claude_root),
@@ -298,16 +298,143 @@ class TestSessCLI(unittest.TestCase):
         self.assertIn("【任务书", r_child.stdout)
         self.assertIn("【汇报", r_child.stdout)
 
+    def _codex_file(self, name, sid, text, age=0):
+        path = self.codex_root / "sessions" / "old" / name
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age * 86400))
+        self._write_jsonl(path, [
+            {"type": "session_meta", "payload": {"id": sid, "cwd": "/example"}},
+            {"type": "response_item", "timestamp": ts, "payload": {
+                "type": "message", "role": "user", "content": [{"text": text}]}},
+        ])
+        return path
+
+    def test_three_sources_and_shared_time_limits(self):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self._write_jsonl(self.claude_root / "demo" / "cccc3333.jsonl", [
+            {"type": "user", "timestamp": ts, "message": {"content": "needle-claude"}}])
+        self._write_jsonl(self.anti_root / "brain/aaaa1111/.system_generated/logs/transcript.jsonl", [
+            {"type": "USER_INPUT", "created_at": ts, "content": "<USER_REQUEST>needle-anti</USER_REQUEST>"}])
+        self._codex_file("new.jsonl", "019a0000-0001", "needle-codex")
+        self._codex_file("older.jsonl", "019a0000-0002", "needle-older", age=10)
+        self._codex_file("oldest.jsonl", "019a0000-0003", "needle-oldest", age=40)
+        self.assertNotIn("Codex", self.run_sess("list", "-s", "claude").stdout)
+        self.assertFalse(self.codex_cache.exists())
+        listing = self.run_sess("list").stdout
+        hits = self.run_sess("grep", "needle").stdout
+        for source in ("claude", "anti", "codex"):
+            self.assertIn("needle-" + source, listing)
+            self.assertIn("needle-" + source, hits)
+        self.assertNotIn("needle-older", listing)
+        self.assertIn("needle-older", hits)
+        self.assertNotIn("needle-oldest", hits)
+        self.assertIn("⟦needle⟧-codex", self._run_jump(hits, "019a0000-0001"))
+        only = self.run_sess("grep", "needle", "-s", "codex").stdout
+        self.assertIn("needle-older", only)
+        self.assertNotIn("needle-oldest", only)
+        self.assertNotIn("needle-claude", only)
+        self.assertNotIn("needle-older", self.run_sess("list", "-s", "codex").stdout)
+        self.assertIn("needle-older", self.run_sess("list", "-d", "15", "-s", "codex").stdout)
+        self.assertIn("needle-oldest", self.run_sess("grep", "needle", "-a", "-s", "codex").stdout)
+
+    def test_codex_incremental_append_rename_delete_and_title(self):
+        path = self._codex_file("open.jsonl", "thread-1", "first")
+        stable = self._codex_file("stable.jsonl", "thread-2", "unchanged")
+        self.assertIn("first", self.run_sess("show", "thread-1").stdout)
+        # 不用运行时间猜测是否命中缓存，记录实际重新写入的页。
+        db = sqlite3.connect(self.codex_cache)
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE writes(path TEXT);
+            CREATE TRIGGER log_write AFTER INSERT ON sess_codex_pages BEGIN
+                INSERT INTO writes VALUES (NEW.path);
+            END;
+        """)
+        self._write_jsonl(self.codex_root / "session_index.jsonl", [{"id": "thread-1", "thread_name": "Renamed"}])
+        self.assertIn("Renamed", self.run_sess("show", "thread-1").stdout)
+        self.assertEqual(db.execute("SELECT * FROM writes").fetchall(), [])
+        fragment = '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"second'
+        with path.open("a") as fh:
+            fh.write(fragment)
+        self.assertIn("first", self.run_sess("show", "thread-1").stdout)
+        with path.open("a") as fh:
+            fh.write('"}]}}\n')
+        self.assertIn("second", self.run_sess("grep", "second", "-a").stdout)
+        self.assertEqual(db.execute("SELECT path FROM writes").fetchall(), [(str(path),)] * 2)
+        moved = self.codex_root / "archived_sessions" / path.name
+        moved.parent.mkdir()
+        path.rename(moved)
+        self.assertEqual(self.run_sess("show", "thread-1").stdout.count("second"), 1)
+        moved.unlink()
+        self.assertEqual(self.run_sess("show", "thread-1", check=False).returncode, 1)
+        self.assertEqual(db.execute("SELECT count(*) FROM sess_codex_pages").fetchone(), (1,))
+
+        stable.unlink()
+        self.run_sess("list")
+        self.assertEqual(db.execute("SELECT count(*) FROM sess_codex_pages").fetchone(), (0,))
+
+    def test_codex_legacy_cache_and_failed_rebuild(self):
+        self.codex_cache = self.codex_cache.with_suffix(".jsonl")
+        self.env["SESS_CODEX_CACHE"] = str(self.codex_cache)
+        self.codex_cache.parent.mkdir()
+        legacy = '{"id":"archived"}\n'
+        self.codex_cache.write_text(legacy)
+        self._codex_file("new.jsonl", "thread-1", "first")
+        self.run_sess("codex-build")
+        self.assertEqual(self.codex_cache.read_text(), legacy)
+        cache = self.codex_cache.with_name(self.codex_cache.name + ".sqlite3")
+        saved = cache.read_bytes()
+        self._write_jsonl(self.codex_root / "sessions/broken.jsonl", [{"type": "session_meta", "payload": {}}])
+        self.assertNotEqual(self.run_sess("codex-build", check=False).returncode, 0)
+        self.assertEqual(cache.read_bytes(), saved)
+        self.assertIn("first", self.run_sess("show", "thread-1").stdout)
+
+    def test_codex_cache_unwritable(self):
+        self._codex_file("new.jsonl", "thread-1", "still searchable")
+        self.codex_cache.parent.write_text("not a directory")
+        result = self.run_sess("grep", "searchable")
+        self.assertIn("still searchable", result.stdout)
+        self.assertIn("无法保存", result.stderr)
+
+    def test_missing_zstd_keeps_plain_and_other_sources(self):
+        self._codex_file("new.jsonl", "thread-1", "plain")
+        self._write_jsonl(self.claude_root / "demo" / "cccc3333.jsonl", [
+            {"type": "user", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": "claude-only"}}])
+        for name in ("one", "two"):
+            (self.codex_root / f"sessions/{name}.jsonl.zst").write_bytes(b"unavailable")
+        code = ("import runpy,sys;sys.modules['compression']=sys.modules['zstandard']=None;"
+                "runpy.run_path(sys.argv.pop(1),run_name='__main__')")
+        r = subprocess.run([sys.executable, "-c", code, str(SESS_BIN), "list", "-a"],
+                           env=self.env, capture_output=True, text=True, check=True)
+        self.assertIn("plain", r.stdout)
+        self.assertIn("claude-only", r.stdout)
+        self.assertEqual(r.stderr.count("zstandard"), 1)
+
+    def test_format_switch_and_live_tool_output(self):
+        if not sess.zstd:
+            self.skipTest("no zstd decoder")
+        path = self._codex_file("same.jsonl", "thread-1", "shared")
+        self.assertIn("shared", self.run_sess("list").stdout)
+        compressed = path.with_suffix(".jsonl.zst")
+        compressed.write_bytes(sess.zstd.compress(path.read_bytes()))
+        path.unlink()
+        self.assertIn("shared", self.run_sess("show", "thread-1").stdout)
+        self._codex_file(path.name, "thread-1", "reopened")
+        with path.open("a") as fh:
+            fh.write(json.dumps({"type": "response_item", "payload": {
+                "type": "function_call_output", "output": "tool-result"}}) + "\n")
+        self.assertIn("reopened", self.run_sess("show", "thread-1").stdout)
+        self.assertNotIn("shared", self.run_sess("show", "thread-1").stdout)
+        self.assertIn("tool-result", self.run_sess("show", "thread-1", "--tools").stdout)
+        self.assertIn("tool-result", self.run_sess("grep", "-r", "tool", "-a", "tool-result").stdout)
+
     def test_codex_build_and_subagent_ordinal_slicing(self):
-        try:
-            import zstandard
-        except ImportError:
-            self.skipTest("zstandard not installed")
+        if not sess.zstd:
+            self.skipTest("no zstd decoder")
 
         def write_zst(path: Path, records: list[dict]):
             path.parent.mkdir(parents=True, exist_ok=True)
             data = ("\n".join(json.dumps(x, ensure_ascii=False) for x in records) + "\n").encode("utf-8")
-            path.write_bytes(zstandard.ZstdCompressor().compress(data))
+            path.write_bytes(sess.zstd.compress(data))
 
         self._write_jsonl(self.codex_root / "session_index.jsonl", [{"id": "019a0000-0001", "thread_name": "Codex Migration"}])
         # Main session split across two files (paged continuation)
@@ -354,7 +481,7 @@ class TestSessCLI(unittest.TestCase):
         r_build = self.run_sess("codex-build")
         self.assertIn("主会话 1 场，派出的子代理 1 个；跳过内部安全审批子代理 1 个", r_build.stdout)
 
-        r_grep = self.run_sess("grep", "INHERITED_SHOULD_BE_DROPPED", "-s", "codex", "--sub", check=False)
+        r_grep = self.run_sess("grep", "INHERITED_SHOULD_BE_DROPPED", "-s", "codex", "-a", "--sub", check=False)
         self.assertEqual(r_grep.returncode, 1)
 
         r_show = self.run_sess("show", "019a0000-0001", "-s", "codex")
