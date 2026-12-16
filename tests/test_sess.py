@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -76,6 +77,13 @@ class TestSessCLI(unittest.TestCase):
             text=True,
             check=check,
         )
+
+    def _run_jump(self, output, sid):
+        line = next(line for line in output.splitlines() if f"看前后文：sess show {sid} " in line)
+        cmd = shlex.split(line.partition("看前后文：")[2].removesuffix("）"))
+        result = self.run_sess(*cmd[1:], check=False)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        return result.stdout
 
     def _write_jsonl(self, path: Path, items: list[dict], mtime: float | None = None):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,12 +190,52 @@ class TestSessCLI(unittest.TestCase):
         self.assertIn("[用户 · 开题+中期]", r.stdout)
         self.assertNotIn("OnlyOne", r.stdout)
         self.assertIn("2 场有命中；另有 1 场只搜到其中一部分词", r.stdout)
-        self.assertIn("-g '开题|中期'", r.stdout)
+        spread = self._run_jump(r.stdout, "cccc3333")
+        self.assertEqual(spread.count(" · 命中"), 2)
+        self.assertIn("⟦开题⟧报告怎么写", spread)
+        self.assertIn("⟦中期⟧检查要交什么", spread)
+        together = self._run_jump(r.stdout, "dddd4444")
+        self.assertEqual(together.count(" · 命中"), 1)
+        self.assertIn("⟦开题⟧和⟦中期⟧的时间表", together)
 
         # 几个词写进一对引号时按一整串找；没搜到要提示分开写
         r_phrase = self.run_sess("grep", "开题 中期", "-a", check=False)
         self.assertEqual(r_phrase.returncode, 1)
         self.assertIn("分开写", r_phrase.stdout)
+
+    def test_grep_jump_keeps_regexes_independent(self):
+        self._write_jsonl(
+            self.claude_root / "demo" / "ffff6666-0000-0000-0000-000000000006.jsonl",
+            [{"type": "user", "timestamp": f"2026-12-10T10:0{i}:00Z", "origin": {"kind": "human"},
+              "message": {"content": text}}
+             for i, text in enumerate(("FOO", "bar", "BAR", "aa", "bb", "it's fine"))],
+        )
+        for patterns, expected in [
+            (("it's fine", "(?i)foo"), ("it's fine", "FOO")),
+            (("(?i)foo", "bar"), ("FOO", "bar")),
+            (("(?P<word>FOO)", "(?P<word>bar)"), ("FOO", "bar")),
+            ((r"(a)\1", r"(b)\1"), ("aa", "bb")),
+        ]:
+            with self.subTest(patterns=patterns):
+                r = self.run_sess("grep", *patterns, "-a")
+                shown = self._run_jump(r.stdout, "ffff6666")
+                self.assertEqual(shown.count(" · 命中"), len(expected))
+                for word in expected:
+                    self.assertIn(f"⟦{word}⟧", shown)
+
+    def test_grep_jump_highlights_overlapping_tool_matches(self):
+        # 第一个参数在末尾命中，长输出仍应围绕原文中最早的命中截取。
+        text = "x" * 400 + " Refresh_Token " + "x" * 400 + " --version"
+        self._write_jsonl(
+            self.claude_root / "demo" / "aaaa1111-0000-0000-0000-000000000001.jsonl",
+            [{"type": "user", "timestamp": "2026-12-10T10:00:00Z", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "cmd", "content": text},
+            ]}}],
+        )
+        r = self.run_sess("grep", "-a", "-i", "-r", "tool", "--", "--version", "refresh_", "_token")
+        shown = self._run_jump(r.stdout, "aaaa1111")
+        self.assertIn("⟦Refresh_Token⟧", shown)
+        self.assertNotIn("--version", shown)
 
     def test_antigravity_parent_and_subagent_roles(self):
         now = time.time()

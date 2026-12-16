@@ -6,14 +6,14 @@
                                        写几个词时，一场里每个词都搜到才算命中，词可以在不同的消息里
                                        -r 默认 user+ai；tool 搜命令和命令输出
                                        默认不含子代理的对话，--sub 把它们也搜进来
-  sess show ID [-r user|ai|all] [--tools] [--tail N] [-w 每段最多字数] [-g 正则 [-C 条数=2] [-i]]
+  sess show ID [-r user|ai|all] [--tools] [--tail N] [-w 每段最多字数] [-g 正则 …] [-C 条数=2] [-i]
                                        导出一场对话的正文；ID 写前几位即可，子代理的 ID 也行
-                                       -g 只看命中的条目和前后各 -C 条
+                                       -g 可重复，显示命中任一正则的条目和前后各 -C 条
   -a 不限时间。三个子命令都能加 -s claude|anti 只看一边，默认同时扫 Claude 和 Antigravity。
   -s codex 查 Codex 归档记录（默认不限时间，加 -d 才限）。首次需先运行 sess codex-build，
   把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存；Codex 内部的安全审批子代理不收录。
 """
-import argparse, datetime, glob, io, json, os, re, shlex, sqlite3, sys, time
+import argparse, datetime, glob, heapq, io, json, os, re, shlex, sqlite3, sys, time
 from collections import Counter
 
 ROOT = os.path.expanduser(os.environ.get('SESS_CLAUDE_ROOT', '~/.claude/projects'))
@@ -540,6 +540,8 @@ def label(role, src, grep=False):
 def cmd_grep(a):
     # 写了几个词时，一场会话要把每个词都搜到才算命中，词可以落在不同的消息里
     pats = [re.compile(p, re.I if a.ignore_case else 0) for p in a.pattern]
+    # 每个正则单独传给 show，避免内联标志、捕获组和反向引用互相影响。
+    filters = ' '.join(('-g=' if p.startswith('-') else '-g ') + shlex.quote(p) for p in a.pattern)
     multi, partial = len(pats) > 1, 0
     # -r user 只指真人说的话；子代理收到的消息不搜，原文就是发送方那边的汇报，搜了会一段话命中两次
     text = {'user', 'brief', 'followup'} | AI_SIDE
@@ -594,7 +596,7 @@ def cmd_grep(a):
             words = ' · ' + '+'.join(a.pattern[i] for i in which) if multi else ''
             print(f"  {d:%m-%d %H:%M} " if d else '  ', f'[{label(role, src, grep=True)}{words}]', snip)
             shown += 1
-        jump = f"sess show {short(own_id(f, src), src)} -g {shlex.quote('|'.join(a.pattern))}" + (' -i' if a.ignore_case else '') \
+        jump = f"sess show {short(own_id(f, src), src)} {filters}" + (' -i' if a.ignore_case else '') \
             + (' --tools' if any(h[1] in ('call', 'result') for h in hits) else '') + (' -s codex' if src == 'codex' else '')
         more = f'这场还有 {len(hits) - a.per} 处；' if len(hits) > a.per else ''
         print(f'  （{more}看前后文：{jump}）')
@@ -614,6 +616,26 @@ def cmd_grep(a):
                  if not multi and len(a.pattern[0].split()) > 1 else ''))
         sys.exit(1)
     print(f'\n扫了{span} {scanned} 场，{len(set(seen.values()))} 场有命中' + (f'，另有 {len(forks)} 场分叉会话含同样的内容' if forks else '') + part_note)
+
+
+def highlight(s, pats, lo, hi):
+    # 各正则只匹配原文，重叠的范围合并高亮，避免后一个正则匹配到前一个加的括号。
+    spans = []
+    for m in heapq.merge(*(p.finditer(s, lo) for p in pats), key=lambda m: m.start()):
+        start, end = m.span()
+        if start >= hi:
+            break
+        if start == end:
+            continue
+        if spans and start < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    parts = []
+    for start, end in spans:
+        parts.extend((s[lo:start], f'⟦{s[start:min(end, hi)]}⟧'))
+        lo = end
+    return ''.join(parts) + s[lo:hi]
 
 
 def cmd_show(a):
@@ -658,31 +680,38 @@ def cmd_show(a):
             d = local(ts)
             print(f"  {d:%m-%d %H:%M}  " if d else '  ', cid or '（未取得子代理 ID）', ' ', kind, ' ', desc, sep='')
         print()
-    pat = re.compile(a.grep, re.I if a.ignore_case else 0) if a.grep else None
+    pats = [re.compile(p, re.I if a.ignore_case else 0) for p in a.grep]
     keep = range(len(rows))
-    if pat:
-        hits = {i for i, (_, _, s) in enumerate(rows) if pat.search(s)}
+    hits = {}
+    if pats:
+        for i, (_, _, s) in enumerate(rows):
+            first = min((m.start() for p in pats if (m := p.search(s))), default=None)
+            if first is not None:
+                hits[i] = first
         if not hits:
             why = ([] if a.tools else ['命令和命令输出加 --tools 才搜得到']) + ([] if a.role == 'all' else [f'-r {a.role} 只搜了一方的话'])
-            print(f'这场里没有匹配 {a.grep}' + (f'（{"；".join(why)}）' if why else ''))
+            print(f'这场里没有匹配 {" 或 ".join(a.grep)}' + (f'（{"；".join(why)}）' if why else ''))
             sys.exit(1)
         keep = sorted({j for i in hits for j in range(max(0, i - a.context), min(len(rows), i + a.context + 1))})
     prev = -1
     for i in keep:
         role, ts, s = rows[i]
-        if pat and prev >= 0 and i > prev + 1:
+        if pats and prev >= 0 and i > prev + 1:
             print(f'……（中间省略 {i - prev - 1} 条）……\n')
         prev = i
-        hit = pat and i in hits
+        hit = i in hits
         d = local(ts)
         lim = a.width or (300 if role in ('call', 'result') else None)
-        if hit and lim and len(s) > lim:  # 命中的长命令和长输出，截命中处附近的一段
-            lo = max(0, min(pat.search(s).start() - lim // 2, len(s) - lim))
-            body = ('…' if lo else '') + s[lo:lo + lim] + ('…' if lo + lim < len(s) else '') + f'（共 {len(s)} 字）'
+        if hit:
+            lo, hi = 0, len(s)
+            if lim and len(s) > lim:  # 长消息围绕原文里最早的命中截取
+                lo = max(0, min(hits[i] - lim // 2, len(s) - lim))
+                hi = lo + lim
+            body = highlight(s, pats, lo, hi)
+            if lo or hi < len(s):
+                body = ('…' if lo else '') + body + ('…' if hi < len(s) else '') + f'（共 {len(s)} 字）'
         else:
             body = s if not lim or len(s) <= lim else s[:lim] + f'…（共 {len(s)} 字）'
-        if hit:
-            body = pat.sub(lambda m: f'⟦{m.group(0)}⟧' if m.group(0) else '', body)
         tag = f"{label(role, src)}{f' {d:%m-%d %H:%M}' if d else ''}{' · 命中' if hit else ''}"
         print(f'【{tag}】', body, '' if role in ('call', 'result') else '\n')
 
@@ -704,7 +733,8 @@ def main():
     p.add_argument('--sub', action='store_true', help='把子代理的对话也搜进来（默认不含），命中标明是哪场会话的子代理'); src_opt(p); p.set_defaults(fn=cmd_grep)
     p = sub.add_parser('show'); p.add_argument('id'); p.add_argument('-r', dest='role', default='all', choices=['user', 'ai', 'claude', 'all'])
     p.add_argument('--tools', action='store_true'); p.add_argument('--tail', type=int); p.add_argument('-w', dest='width', type=int)
-    p.add_argument('-g', dest='grep', help='只看命中这个正则的条目和前后几条'); p.add_argument('-C', dest='context', type=int, default=2, help='-g 时前后各带几条，默认 2')
+    p.add_argument('-g', dest='grep', action='append', default=[], help='可重复，显示命中任一正则的条目和前后几条')
+    p.add_argument('-C', dest='context', type=int, default=2, help='-g 时前后各带几条，默认 2')
     p.add_argument('-i', dest='ignore_case', action='store_true'); src_opt(p); p.set_defaults(fn=cmd_show)
     p = sub.add_parser('codex-build', help='把 Codex 的 .jsonl.zst 压缩记录抽成正文缓存'); p.set_defaults(fn=codex_build)
     a = ap.parse_args()
