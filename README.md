@@ -98,12 +98,14 @@ sess grep "schema" -s codex -a
 
 `list`、`grep` 和 `show` 默认查三个平台。用 `-s claude`、`-s anti` 或 `-s codex` 限定来源。`list` 和 `grep` 按会话最近活动时间筛选，分别默认 7 天和 30 天。用 `-d 天数` 调整范围，`-a` 不限时间。`show` 按 ID 查找，不受时间限制。
 
-**Codex 缓存与升级**
+**会话正文缓存与升级**
 
-- 第一次查询 Codex 时，`sess` 从 `sessions/` 和 `archived_sessions/` 下的 `.jsonl`、`.jsonl.zst` 提取正文。历史记录较多时首次查询会慢一些。之后按文件路径、修改时间和大小复用缓存，只重新解析新增或变化的文件。需要全量重建时运行 `sess codex-build`。
-- 缓存默认保存在 `~/.cache/sess/codex.sqlite3`，包含可读的会话正文。命令和输出按需从原记录读取。请保留原记录。升级时会从原记录重建，旧版 `codex.jsonl` 保持原样。
-- 可用 `SESS_CLAUDE_ROOT`、`SESS_ANTI_ROOT`、`SESS_CODEX_ROOT` 自定义数据目录，用 `SESS_CODEX_CACHE` 指定缓存文件。如果该变量指向已有的旧版 JSONL 缓存，新文件名会追加 `.sqlite3`。
-- 没有解压库时会提示并跳过需要解压的记录，其他来源和明文仍可查询。缓存目录不可写时，当次查询仍会读取原记录。
+- `list`、`grep` 和 `show` 共享本地 SQLite 缓存。Claude Code 主会话与 Antigravity 按需加载，Codex 批量读取后按会话 ID 合并。Claude Code 子代理、工具调用和输出按需读取原件。原始记录请保留。
+- 首次查询或升级 Codex 旧库时需要解析原件，历史记录较多时会慢一些。之后按原件修改时间、大小、各平台解析代码指纹和相关元数据判断是否复用。即使只追加一句话，也会整份重读该文件，以保留跨消息的去重逻辑。修改帮助文字不会触发全量重建。
+- 默认位置为 `~/.cache/sess/{claude,anti,codex}.sqlite3`，含可读正文，新建文件权限为 `0600`。查询某一来源时同步清理该数据根目录下确认已删除的原件对应的记录。无后台进程。
+- 用 `SESS_CLAUDE_ROOT`、`SESS_ANTI_ROOT`、`SESS_CODEX_ROOT` 指定数据目录，用 `SESS_CLAUDE_CACHE`、`SESS_ANTI_CACHE`、`SESS_CODEX_CACHE` 分别指定缓存文件。若 Codex 缓存变量指向旧 JSONL 文件，保留它并使用同路径追加 `.sqlite3` 的数据库。
+- Antigravity 的标题、父会话、子代理身份和代理名按会话校验。列表库读不完整时，当次查询跳过该平台缓存并提示。缓存无法写入时仍用原件完成查询。缺少解压库会提示并跳过必须解压的 Codex 文件。
+- `sess codex-build` 可强制重建当前 Codex 根目录的缓存。重建失败时保留原库，其他根目录不受影响。旧版缓存表在首次写入新缓存时删除。
 
 ### 2. `peek` — 看图、看视频、看文档、量响度
 

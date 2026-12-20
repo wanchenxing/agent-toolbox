@@ -1,5 +1,7 @@
+from contextlib import closing, redirect_stderr
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -10,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
 SESS_BIN = BIN_DIR / "sess"
@@ -50,6 +53,60 @@ class TestSessUnit(unittest.TestCase):
         self.assertEqual(sess.codex_user("# AGENTS.md\nrules here"), "")
 
 
+    def test_parser_versions_are_stable_and_selective(self):
+        def versions(mod):
+            return [mod.parser_version(fn) for fn in (mod.claude_events, mod.anti_events, mod.codex_read)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = load_script("isolated_sess", SESS_BIN)
+            base = versions(mod)
+            mod.ANTI = tmp
+            with closing(sqlite3.connect(Path(tmp) / "conversation_summaries.db")) as db:
+                db.execute("CREATE TABLE conversation_summaries (conversation_id, title, nesting_depth, parent_conversation_id, agent_name)")
+            mod.anti_meta()
+            self.assertEqual(base, versions(mod))
+            mod._anti_meta["new"] = ("new", False, None, "")
+            list(mod.anti_events([], False, mod._anti_meta["new"]))
+            self.assertEqual(base, versions(mod))
+            for idx, (old, new) in enumerate([
+                    ("human(o, sub):\n    ", "human(o, sub):\n    # changed\n    "),
+                    ("'USER_INPUT'", "'USER_INPUT_V2'"),
+                    ("'agent_message'", "'agent_message_2'")]):
+                path = Path(tmp) / f"sess-{idx}"
+                path.write_text(SESS_BIN.read_text().replace(old, new))
+                updated = versions(load_script("changed", path))
+                self.assertEqual([n for n in range(3) if base[n] != updated[n]], [idx])
+            mod.KEEP += (b"more",)
+            self.assertNotEqual(base[0], versions(mod)[0])
+            mod.MSG = mod.re.compile(mod.MSG.pattern, mod.re.I)
+            self.assertNotEqual(base[1], versions(mod)[1])
+            self.assertEqual(base[2], versions(mod)[2])
+
+    def test_changed_while_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample"
+            path.write_text("first")
+            def changing(fh):
+                yield fh.read()
+                with path.open("a") as out:
+                    out.write("second")
+            st, data, stable = sess.read_snapshot(str(path), changing)
+            self.assertEqual((st.st_size, data, stable), (5, ["first"], False))
+
+    def test_codex_build_skips_caching_a_file_that_changed_while_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "codex/sessions/a.jsonl")
+            log.parent.mkdir(parents=True)
+            log.write_text(json.dumps({"type": "session_meta", "payload": {"id": "S1"}}) + "\n")
+            real = sess.read_snapshot
+            def unstable(*args, **kwargs):
+                return *real(*args, **kwargs)[:2], False
+            with mock.patch.multiple(sess, CODEX=str(Path(tmp, "codex")), CODEX_CACHE=str(Path(tmp, "c.sqlite3")),
+                                     read_snapshot=unstable), redirect_stderr(io.StringIO()):
+                out, _ = sess.codex_refresh(force=True)
+            self.assertIn("S1", out)
+
+
 class TestSessCLI(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="test_sess_")
@@ -58,12 +115,16 @@ class TestSessCLI(unittest.TestCase):
         self.anti_root = self.root / "anti"
         self.codex_root = self.root / "codex"
         self.codex_cache = self.root / "cache #1" / "codex.sqlite3"
+        self.claude_cache = self.root / "cache #1" / "claude.sqlite3"
+        self.anti_cache = self.root / "cache #1" / "anti.sqlite3"
         self.env = {
             **os.environ,
             "SESS_CLAUDE_ROOT": str(self.claude_root),
             "SESS_ANTI_ROOT": str(self.anti_root),
             "SESS_CODEX_ROOT": str(self.codex_root),
             "SESS_CODEX_CACHE": str(self.codex_cache),
+            "SESS_CLAUDE_CACHE": str(self.claude_cache),
+            "SESS_ANTI_CACHE": str(self.anti_cache),
         }
 
     def tearDown(self):
@@ -345,7 +406,7 @@ class TestSessCLI(unittest.TestCase):
         self.addCleanup(db.close)
         db.executescript("""
             CREATE TABLE writes(path TEXT);
-            CREATE TRIGGER log_write AFTER INSERT ON sess_codex_pages BEGIN
+            CREATE TRIGGER log_write AFTER INSERT ON pages BEGIN
                 INSERT INTO writes VALUES (NEW.path);
             END;
         """)
@@ -366,11 +427,11 @@ class TestSessCLI(unittest.TestCase):
         self.assertEqual(self.run_sess("show", "thread-1").stdout.count("second"), 1)
         moved.unlink()
         self.assertEqual(self.run_sess("show", "thread-1", check=False).returncode, 1)
-        self.assertEqual(db.execute("SELECT count(*) FROM sess_codex_pages").fetchone(), (1,))
+        self.assertEqual(db.execute("SELECT count(*) FROM pages").fetchone(), (1,))
 
         stable.unlink()
         self.run_sess("list")
-        self.assertEqual(db.execute("SELECT count(*) FROM sess_codex_pages").fetchone(), (0,))
+        self.assertEqual(db.execute("SELECT count(*) FROM pages").fetchone(), (0,))
 
     def test_codex_legacy_cache_and_failed_rebuild(self):
         self.codex_cache = self.codex_cache.with_suffix(".jsonl")
@@ -487,6 +548,141 @@ class TestSessCLI(unittest.TestCase):
         r_show = self.run_sess("show", "019a0000-0001", "-s", "codex")
         self.assertIn("升级数据库 schema", r_show.stdout)
         self.assertIn("alembic 迁移脚本", r_show.stdout)
+
+    def _cached(self, path):
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            return db.execute('SELECT path, version, deps, body FROM pages ORDER BY path').fetchall()
+
+    def _claude_file(self, text="我们修复了登录超时问题"):
+        path = self.claude_root / "demo/cccc3333.jsonl"
+        self._write_jsonl(path, [
+            {"type": "user", "message": {"content": text}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "result-only"}]}}
+        ])
+        return path
+
+    def test_claude_cache_hit_append_corrupt_delete(self):
+        path = self._claude_file()
+        args = ("grep", "登录超时", "-s", "claude", "-a")
+        first = self.run_sess(*args).stdout
+        self.assertIn("登录超时", first)
+        self.assertEqual(self.claude_cache.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("result-only", self._cached(self.claude_cache)[0][3])
+        with closing(sqlite3.connect(self.claude_cache)) as db:
+            db.executescript("""
+                CREATE TABLE writes(path TEXT);
+                CREATE TRIGGER log_write AFTER INSERT ON pages BEGIN
+                    INSERT INTO writes VALUES (NEW.path);
+                END;
+            """)
+            self.assertEqual(first, self.run_sess(*args).stdout)
+            self.assertIn("result-only", self.run_sess("grep", "result-only", "-r", "tool", "-a").stdout)
+            self.assertEqual(db.execute("SELECT count(*) FROM writes").fetchone(), (0,))
+            db.execute("UPDATE pages SET body='broken'")
+            db.commit()
+            self.assertEqual(first, self.run_sess(*args).stdout)
+            with path.open("a") as f:
+                f.write('{"type":"assistant","message":{"content":"other text"}}\n')
+            self.assertIn("other text", self.run_sess("show", "cccc3333", "-s", "claude").stdout)
+            self.assertEqual(db.execute("SELECT count(*) FROM writes").fetchone(), (2,))
+        self.run_sess("list", "-s", "claude", "-d", "0")
+        self.assertEqual(len(self._cached(self.claude_cache)), 1)
+        path.unlink()
+        self.assertEqual(self.run_sess(*args, check=False).returncode, 1)
+        self.assertEqual(self._cached(self.claude_cache), [])
+
+    def test_queued_command_is_reconciled_after_append(self):
+        path = self.claude_root / "demo/abcd1234.jsonl"
+        self._write_jsonl(path, [{"type": "attachment", "attachment": {
+            "type": "queued_command", "origin": {"kind": "human"}, "prompt": "deferred text"}}])
+        for i in range(2):
+            if i:
+                with path.open("a") as f:
+                    f.write('{"type":"user","message":{"content":"deferred text"}}\n')
+            self.assertEqual(self.run_sess("show", "abcd1234").stdout.count("deferred text"), 1)
+
+    def test_anti_metadata_changes_and_recovery(self):
+        folder = self.anti_root / "brain/aaaa1111/.system_generated/logs"
+        log = folder / "transcript.jsonl"
+        self._write_jsonl(log, [
+            {"type": "USER_INPUT", "content": "user-text"},
+            {"type": "SYSTEM_MESSAGE", "content":
+                "<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=bbbb2222 priority=high content=direct-task</SYSTEM_MESSAGE>"},
+        ])
+        meta = self.anti_root / "conversation_summaries.db"
+        args = ("show", "aaaa1111", "-s", "anti")
+        with closing(sqlite3.connect(meta)) as db:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id, title, nesting_depth, parent_conversation_id, agent_name)")
+            self.assertIn("user-text", self.run_sess(*args).stdout)
+            db.execute("INSERT INTO conversation_summaries VALUES ('aaaa1111', 'New title', 1, 'bbbb2222', '')")
+            db.commit()
+            first = self.run_sess(*args).stdout
+            self.assertIn("New title", first)
+            self.assertIn("【任务书", first)
+            self.assertNotIn("user-text", first)
+            db.execute("UPDATE conversation_summaries SET parent_conversation_id='cccc3333'")
+            db.commit()
+            self.assertNotIn("【任务书", self.run_sess(*args).stdout)
+            saved = self._cached(self.anti_cache)
+            db.execute("ALTER TABLE conversation_summaries RENAME TO unavailable")
+            fallback = self.run_sess(*args)
+            self.assertIn("跳过缓存", fallback.stderr)
+            self.assertIn("user-text", fallback.stdout)
+            self.assertEqual(self._cached(self.anti_cache), saved)
+            db.execute("ALTER TABLE unavailable RENAME TO conversation_summaries")
+            self.assertNotIn("user-text", self.run_sess(*args).stdout)
+            full = folder / "transcript_full.jsonl"
+            self._write_jsonl(full, [{"type": "PLANNER_RESPONSE", "content": "full-log"}])
+            self.assertIn("full-log", self.run_sess(*args).stdout)
+            full.unlink()
+            self.assertNotIn("full-log", self.run_sess(*args).stdout)
+            self.assertEqual(self._cached(self.anti_cache), saved)
+
+    def test_codex_v1_migration_and_isolated_roots(self):
+        f = self._codex_file("main.jsonl", "thread-1", "new-body")
+        self.codex_cache.parent.mkdir()
+        with closing(sqlite3.connect(self.codex_cache)) as db:
+            db.execute("CREATE TABLE sess_codex_pages(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, body TEXT)")
+            db.execute("INSERT INTO sess_codex_pages VALUES (?, 1, 2, 'legacy')", (str(f),))
+            db.execute("CREATE TABLE sess_pages_v2(src TEXT, root TEXT, path TEXT)")
+            db.commit()
+            self._write_jsonl(self.codex_root / "sessions/broken.jsonl", [{"type": "session_meta", "payload": {}}])
+            first = self.run_sess("list")
+            self.assertIn("首次升级", first.stderr)
+            self.assertIn("new-body", first.stdout)
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [("pages",)])
+            self.assertNotIn("首次升级", self.run_sess("list").stderr)
+        (self.codex_root / "sessions/broken.jsonl").unlink()
+        self.codex_root = self.root / "codex2"
+        self.env["SESS_CODEX_ROOT"] = str(self.codex_root)
+        self._codex_file("extra.jsonl", "thread-2", "second-root")
+        self.run_sess("codex-build")
+        self.assertEqual(len(self._cached(self.codex_cache)), 2)
+        self.assertNotIn("new-body", self.run_sess("list").stdout)
+
+    def test_real_entry_change_invalidates_cached_events(self):
+        self._claude_file("needle")
+        self.run_sess("list")
+        old = self._cached(self.claude_cache)[0][1]
+        spec = self.root / "modified-sess"
+        spec.write_text(SESS_BIN.read_text().replace("t not in ('user', 'assistant')", "t not in ('other', 'assistant')"))
+        result = subprocess.run([sys.executable, str(spec), "grep", "needle", "-s", "claude"],
+                                capture_output=True, text=True, env=self.env)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotEqual(old, self._cached(self.claude_cache)[0][1])
+        self.assertIn("needle", self.run_sess("list").stdout)
+
+    def test_concurrent_queries(self):
+        self._claude_file("concurrent")
+        cmd = [sys.executable, str(SESS_BIN), "grep", "-s", "claude", "concurrent"]
+        jobs = [subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(3)]
+        for job in jobs:
+            out, err = job.communicate(timeout=15)
+            self.assertEqual((job.returncode, err), (0, b""))
+            self.assertIn(b"concurrent", out)
+        self._claude_file("edited after concurrent queries")
+        self.assertIn("edited after", self.run_sess("list").stdout)
+        self.assertEqual(len(self._cached(self.claude_cache)), 1)
 
 
 if __name__ == "__main__":

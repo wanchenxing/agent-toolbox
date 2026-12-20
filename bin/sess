@@ -10,7 +10,7 @@
                                        导出一场对话的正文；ID 写前几位即可，子代理的 ID 也行
                                        -g 可重复，显示命中任一正则的条目和前后各 -C 条
   -a 不限时间。三个子命令默认查三个平台，-s claude|anti|codex 只看指定平台。
-  Codex 的明文和压缩记录自动增量缓存，内部安全审批子代理不收录。
+  三个来源按文件增量缓存正文。工具输出按需读原件，Codex 内部审批子代理不收录。
   读取 .jsonl.zst 需要 Python 3.14+ 的 compression.zstd 或第三方库 zstandard。
   sess codex-build                     手动重建 Codex 正文缓存，日常无须运行
 """
@@ -72,20 +72,27 @@ def local(ts):
 
 
 _anti_meta = None
+_anti_complete = False
+ANTI_DEFAULT = ('', False, None, '')
 
 
 def anti_meta():
-    """Antigravity 的会话列表库：{id: (标题, 是否子代理对话, 父会话 id, 子代理名)}。读不到就当没有标题。"""
-    global _anti_meta
+    """读完整个列表再发布，区分新会话尚未登记和列表库读取失败。"""
+    global _anti_meta, _anti_complete
     if _anti_meta is None:
-        _anti_meta = {}
+        _anti_complete = False
+        path = Path(ANTI, 'conversation_summaries.db').absolute()
         try:
-            db = sqlite3.connect(f'file:{ANTI}/conversation_summaries.db?mode=ro', uri=True, timeout=2)
-            for cid, title, depth, parent, name in db.execute('select conversation_id, title, nesting_depth, parent_conversation_id, agent_name from conversation_summaries'):
-                _anti_meta[cid] = (title, depth > 0, parent, name or '')
-            db.close()
-        except sqlite3.Error:
-            pass
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+                rows = db.execute('SELECT conversation_id, title, nesting_depth, parent_conversation_id, '
+                                  'agent_name FROM conversation_summaries')
+                _anti_meta = {cid: (title, depth > 0, parent, name or '')
+                              for cid, title, depth, parent, name in rows}
+            _anti_complete = True
+        except (sqlite3.Error, TypeError, ValueError) as ex:
+            _anti_meta = {}
+            if os.path.isdir(ANTI):
+                print(f'sess: Antigravity 元数据读取失败，跳过缓存：{ex}', file=sys.stderr)
     return _anti_meta
 
 
@@ -94,7 +101,7 @@ def anti_id(f):
 
 
 def am(f):
-    return anti_meta().get(anti_id(f), ('', False, None, ''))
+    return anti_meta().get(anti_id(f), ANTI_DEFAULT)
 
 
 def own_id(f, src):
@@ -184,68 +191,66 @@ if zstd is not None:
     CODEX_READ_ERRORS += (zstd.ZstdError,)
 
 
-def codex_read(path, tools=False):
+def codex_read(fh, tools=False):
     """读一个 Codex 记录文件，返回 (会话信息, [(角色, 时间, 文字)])；Codex 内部的安全审批子代理返回 (None, [])。
     子代理的记录开头复制了一段主会话的历史，按序号从 subagent_history_start_ordinal 起算才是它自己的。"""
     meta, rows, start, me, boss = None, [], 0, '/root', None
-    opener = zstd.open if path.endswith('.zst') else open
-    with opener(path, 'rt', encoding='utf-8', errors='replace') as fh:
-        for raw in fh:
-            if meta is None:
-                if '"session_meta"' not in raw:
-                    continue
-                record = json.loads(raw)
-                if record.get('type') != 'session_meta':
-                    continue
-                p = record['payload']
-                if not isinstance(p.get('id'), str) or not p['id']:
-                    raise ValueError('session_meta 缺少会话 ID')
-                src = p.get('source')
-                sub = (src or {}).get('subagent') if isinstance(src, dict) else None
-                if isinstance(sub, dict) and 'other' in sub:
-                    return None, []
-                me = p.get('agent_path') or '/root'
-                boss = me.rsplit('/', 1)[0] or '/root' if sub else None
-                start = p.get('subagent_history_start_ordinal') or 0
-                meta = {'id': p['id'], 'sub': bool(sub), 'parent': p.get('parent_thread_id') or '',
-                        'nick': p.get('agent_nickname') or '', 'task': me.rsplit('/', 1)[-1] if sub else '', 'cwd': p.get('cwd') or ''}
+    for raw in fh:
+        if meta is None:
+            if '"session_meta"' not in raw:
                 continue
-            if '"response_item"' not in raw:
+            record = json.loads(raw)
+            if record.get('type') != 'session_meta':
                 continue
-            try:
-                o = json.loads(raw)
-            except ValueError:
-                if raw.endswith('\n'):
-                    raise
-                break  # 正在追加的最后一行，下次按文件大小刷新
-            if o.get('type') != 'response_item' or (o.get('ordinal') or 0) < start:
+            p = record['payload']
+            if not isinstance(p.get('id'), str) or not p['id']:
+                raise ValueError('session_meta 缺少会话 ID')
+            src = p.get('source')
+            sub = (src or {}).get('subagent') if isinstance(src, dict) else None
+            if isinstance(sub, dict) and 'other' in sub:
+                return None, []
+            me = p.get('agent_path') or '/root'
+            boss = me.rsplit('/', 1)[0] or '/root' if sub else None
+            start = p.get('subagent_history_start_ordinal') or 0
+            meta = {'id': p['id'], 'sub': bool(sub), 'parent': p.get('parent_thread_id') or '',
+                    'nick': p.get('agent_nickname') or '', 'task': me.rsplit('/', 1)[-1] if sub else '', 'cwd': p.get('cwd') or ''}
+            continue
+        if '"response_item"' not in raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            if raw.endswith('\n'):
+                raise
+            break  # 正在追加的最后一行，下次按文件大小刷新
+        if o.get('type') != 'response_item' or (o.get('ordinal') or 0) < start:
+            continue
+        p, ts = o.get('payload') or {}, o.get('timestamp')
+        t = p.get('type')
+        texts = [b.get('text') or '' for b in p.get('content') or [] if isinstance(b, dict)] if isinstance(p.get('content'), list) else []
+        if t == 'message' and p.get('role') == 'assistant':
+            s = '\n'.join(texts).strip()
+            if s:
+                rows.append(('claude', ts, s))
+        elif t == 'message' and p.get('role') == 'user' and not boss:
+            s = '\n'.join(x for x in map(codex_user, texts) if x)
+            if s:
+                rows.append(('user', ts, s))
+        elif t == 'agent_message':  # 代理之间的消息：主代理派的任务、子代理交回的结果
+            s, frm = '\n'.join(texts).strip(), p.get('author') or ''
+            if not s or frm == me:
                 continue
-            p, ts = o.get('payload') or {}, o.get('timestamp')
-            t = p.get('type')
-            texts = [b.get('text') or '' for b in p.get('content') or [] if isinstance(b, dict)] if isinstance(p.get('content'), list) else []
-            if t == 'message' and p.get('role') == 'assistant':
-                s = '\n'.join(texts).strip()
-                if s:
-                    rows.append(('claude', ts, s))
-            elif t == 'message' and p.get('role') == 'user' and not boss:
-                s = '\n'.join(x for x in map(codex_user, texts) if x)
-                if s:
-                    rows.append(('user', ts, s))
-            elif t == 'agent_message':  # 代理之间的消息：主代理派的任务、子代理交回的结果
-                s, frm = '\n'.join(texts).strip(), p.get('author') or ''
-                if not s or frm == me:
-                    continue
-                if boss and frm == boss:
-                    rows.append(('followup' if any(r[0] == 'brief' for r in rows) else 'brief', ts, s))
-                else:
-                    rows.append((f"recv:{frm.rsplit('/', 1)[-1]}", ts, s))
-            elif tools and t in ('function_call', 'custom_tool_call') and p.get('name') != 'send_message':  # send_message 的正文是加密的
-                rows.append(('call', ts, f"{p.get('name')}: {p.get('arguments') or p.get('input') or ''}"))
-            elif tools and t in ('function_call_output', 'custom_tool_call_output'):
-                out = p.get('output')
-                s = out if isinstance(out, str) else '\n'.join(b.get('text') or '' for b in out or [] if isinstance(b, dict))
-                if s:
-                    rows.append(('result', ts, s))
+            if boss and frm == boss:
+                rows.append(('followup' if any(r[0] == 'brief' for r in rows) else 'brief', ts, s))
+            else:
+                rows.append((f"recv:{frm.rsplit('/', 1)[-1]}", ts, s))
+        elif tools and t in ('function_call', 'custom_tool_call') and p.get('name') != 'send_message':  # send_message 的正文是加密的
+            rows.append(('call', ts, f"{p.get('name')}: {p.get('arguments') or p.get('input') or ''}"))
+        elif tools and t in ('function_call_output', 'custom_tool_call_output'):
+            out = p.get('output')
+            s = out if isinstance(out, str) else '\n'.join(b.get('text') or '' for b in out or [] if isinstance(b, dict))
+            if s:
+                rows.append(('result', ts, s))
     if meta is None:
         raise ValueError('未找到 session_meta')
     return meta, rows
@@ -271,7 +276,12 @@ def codex_paths():
     paths, errors = {}, []
     for root in ('sessions', 'archived_sessions'):
         base = os.path.abspath(os.path.join(CODEX, root))
-        if not os.path.isdir(base):
+        try:
+            os.stat(base)
+        except FileNotFoundError:
+            continue
+        except OSError as ex:
+            errors.append(ex)
             continue
         for folder, _, files in os.walk(base, onerror=errors.append):
             for name in files:
@@ -291,12 +301,12 @@ def codex_page(path, tools=False):
     alternate = path.removesuffix('.zst') if path.endswith('.zst') else path + '.zst'
     for p in (path, alternate):
         try:
-            st = os.stat(p)
             if p.endswith('.zst') and zstd is None:
+                os.stat(p)  # 可能刚切回明文
                 warn_zstd()
                 return None
-            meta, rows = codex_read(p, tools)
-            return p, st, meta, rows
+            st, (meta, rows), stable = read_snapshot(p, codex_read, tools)
+            return p, st, meta, rows, stable
         except FileNotFoundError:
             continue
         except CODEX_READ_ERRORS as ex:
@@ -321,28 +331,175 @@ def codex_cache_path():
     return path
 
 
-def codex_saved(cache):
-    if not cache.exists():
-        return {}
-    with closing(sqlite3.connect(cache.as_uri() + '?mode=ro', uri=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sess_codex_pages'").fetchone():
-            return {}
-        return {path: (mtime, size, body) for path, mtime, size, body in
-                db.execute('SELECT path, mtime, size, body FROM sess_codex_pages')}
+def parser_version(entry):
+    """从解析入口本身出发，只跟踪模块内解析代码和静态规则。"""
+    import hashlib
+    import inspect
+    import types
+
+    parts = {}
+
+    def visit(fn):
+        if fn.__name__ in parts:
+            return
+        parts[fn.__name__] = inspect.getsource(fn)
+        codes = [fn.__code__]
+        while codes:
+            code = codes.pop()
+            codes.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
+            for name in code.co_names:
+                value = fn.__globals__.get(name)
+                if inspect.isfunction(value) and value.__module__ == entry.__module__:
+                    visit(value)
+                elif isinstance(value, re.Pattern):
+                    parts[name] = (value.pattern, value.flags)
+                elif isinstance(value, (str, bytes, int, tuple)) and name not in (
+                        'ROOT', 'ANTI', 'CODEX', 'CODEX_CACHE'):
+                    parts[name] = value
+
+    visit(entry)
+    return hashlib.sha256(repr(sorted(parts.items())).encode()).hexdigest()
 
 
-def codex_save(cache, changed, obsolete, force):
-    """事务内提交，解析期间不占写锁。重建时也只替换本工具的页表数据。"""
-    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not cache.exists():
-        os.close(os.open(cache, os.O_CREAT | os.O_RDONLY, 0o600))
-    with closing(sqlite3.connect(cache)) as db, db:
-        db.execute('CREATE TABLE IF NOT EXISTS sess_codex_pages(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, body TEXT)')
-        if force:
-            db.execute('DELETE FROM sess_codex_pages')
+def signature(st):
+    return st.st_mtime_ns, st.st_size
+
+
+def read_snapshot(path, parser, *args, binary=False):
+    """签名来自打开的原件（压缩时取压缩件）。中途追加或换文件时只用本次结果。"""
+    compressed = path.endswith('.zst')
+    binary = binary or compressed
+    kwargs = {} if binary else dict(encoding='utf-8', errors='replace')
+    with open(path, 'rb' if binary else 'rt', **kwargs) as fh:
+        before = os.fstat(fh.fileno())
+        if compressed:
+            with zstd.open(fh, 'rt', encoding='utf-8', errors='replace') as stream:
+                data = parser(stream, *args)
         else:
-            db.executemany('DELETE FROM sess_codex_pages WHERE path=?', ((p,) for p in obsolete))
-        db.executemany('INSERT OR REPLACE INTO sess_codex_pages VALUES (?, ?, ?, ?)', changed)
+            data = parser(fh, *args)
+            if hasattr(data, '__next__'):
+                data = list(data)
+        try:
+            after = os.stat(path)
+            stable = os.path.samestat(before, after) and signature(before) == signature(after)
+        except OSError:
+            stable = False
+    return before, data, stable
+
+
+class BodyCache:
+    """每条命令各来源一条连接。Codex 批读，其余只查选中的文件。"""
+    SELECT = 'SELECT path, mtime, size, deps, body FROM pages WHERE root=? AND version=?'
+    OLD_TABLES = ('sess_codex_pages', 'sess_pages_v2')  # 没有当前结构或解析版本，不再读取
+
+    def __init__(self, src, root, parser, force=False):
+        self.src, self.root = src, os.path.abspath(root)
+        self.db = self.batch = None
+        self.pending = []
+        self.legacy = False
+        self.paths = set()
+        self.force = force
+        self.enabled = True
+        try:
+            self.version = parser_version(parser)
+            if src == 'codex':
+                self.path = codex_cache_path()
+            else:
+                name = os.environ.get(f'SESS_{src.upper()}_CACHE', f'~/.cache/sess/{src}.sqlite3')
+                self.path = Path(name).expanduser().absolute()
+            if self.path.is_file():
+                self.db = sqlite3.connect(self.path, timeout=1)
+                tables = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.legacy = not tables.isdisjoint(self.OLD_TABLES)
+                if self.legacy:
+                    print(f'sess: 首次升级 {SRC_NAME[src]} 正文缓存，将从原件重建', file=sys.stderr)
+                if 'pages' in tables and not force:
+                    self.paths = {p for p, in self.db.execute('SELECT path FROM pages WHERE root=?', (self.root,))}
+                    if src == 'codex':
+                        self.batch = {row[0]: row for row in self.db.execute(self.SELECT, (self.root, self.version))}
+        except (OSError, sqlite3.Error) as ex:
+            self.disable(ex)
+
+    def disable(self, ex):
+        self.enabled = False
+        if self.db:
+            self.db.close()
+            self.db = None
+        if self.force:
+            sys.exit(f'sess: 无法重建 Codex 缓存：{ex}')
+        print(f'sess: {SRC_NAME[self.src]} 缓存不可用，改读原件：{ex}', file=sys.stderr)
+
+    def lookup(self, path, deps=None):
+        if not self.enabled or path not in self.paths:
+            return None
+        try:
+            row = (self.batch.get(path) if self.batch is not None else
+                   self.db.execute(self.SELECT + ' AND path=?', (self.root, self.version, path)).fetchone())
+            if row is None or row[3] != deps:
+                return None
+            st = os.stat(path)
+            if signature(st) != row[1:3]:
+                return None
+            self.paths.discard(path)
+            if self.src == 'codex' and row[4] is None:
+                return st, (None, [])
+            return st, json.loads(row[4])
+        except (OSError, ValueError):
+            return None
+        except sqlite3.Error as ex:
+            self.disable(ex)
+            return None
+
+    def stage(self, path, st, data, deps=None):
+        if self.enabled:
+            body = None if data is None else json.dumps(data, ensure_ascii=False)
+            self.pending.append((self.root, path, *signature(st), self.version, deps, body))
+            self.paths.discard(path)
+
+    def finish(self, failed=False):
+        if not self.enabled:
+            return
+        try:
+            if failed and self.force:
+                sys.exit('sess: 有文件或目录未能完整读取，保留原缓存')
+            # 跳过已验证的路径。即使本次候选为空，也要清理确实删除的原件。
+            missing = []
+            for path in self.paths:
+                try:
+                    os.stat(path)
+                except FileNotFoundError:
+                    missing.append((self.root, path))
+                except OSError:
+                    pass
+            if not (self.pending or missing or self.force or self.legacy):
+                return
+            if self.db is None:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.close(os.open(self.path, os.O_CREAT | os.O_RDONLY, 0o600))
+                self.db = sqlite3.connect(self.path, timeout=1)
+            with self.db as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('''CREATE TABLE IF NOT EXISTS pages(
+                    root TEXT, path TEXT, mtime INTEGER, size INTEGER,
+                    version TEXT, deps TEXT, body TEXT, PRIMARY KEY(root, path))''')
+                if self.force:
+                    db.execute('DELETE FROM pages WHERE root=?', (self.root,))
+                db.executemany('DELETE FROM pages WHERE root=? AND path=?', missing)
+                db.executemany('INSERT OR REPLACE INTO pages VALUES (?,?,?,?,?,?,?)', self.pending)
+                for table in self.OLD_TABLES if self.legacy else ():
+                    db.execute(f'DROP TABLE IF EXISTS {table}')
+            if self.legacy:
+                try:
+                    self.db.execute('VACUUM')  # 删表不会缩小文件
+                except sqlite3.Error as ex:
+                    print(f'sess: {SRC_NAME[self.src]} 缓存已保存，但回收数据库空间失败：{ex}', file=sys.stderr)
+        except (OSError, sqlite3.Error, UnicodeError) as ex:
+            if self.force:
+                sys.exit(f'sess: 无法重建 Codex 缓存：{ex}')
+            print(f'sess: 无法保存 {SRC_NAME[self.src]} 缓存，本次查询仍包含新记录：{ex}', file=sys.stderr)
+        finally:
+            if self.db:
+                self.db.close()
 
 
 def codex_sorted(rows, paged):
@@ -357,44 +514,27 @@ def codex_refresh(force=False):
     paths, errors = codex_paths()
     if not paths and not force and not os.path.isfile(CODEX_CACHE):
         return {}, 0
-    old, changed, entries = {}, [], {}
+    pages = BodyCache('codex', CODEX, codex_read, force)
+    entries = {}
     names = codex_names()
     skipped, failed = 0, len(errors)
-    try:
-        cache = codex_cache_path()
-        if not force:
-            old = codex_saved(cache)
-    except (OSError, sqlite3.Error) as ex:
-        if force:
-            sys.exit(f'sess: 无法读取缓存路径：{ex}')
-        print(f'sess: Codex 缓存不可用，改读原件：{ex}', file=sys.stderr)
-        cache = None
-    verbose = force or (not old and len(paths) > 100)
+    verbose = force or (not pages.batch and len(paths) > 100)
     if verbose:
         print(f'sess: 正在建立 Codex 正文缓存（{len(paths)} 个文件）', file=sys.stderr)
     for i, path in enumerate(paths, 1):
         if verbose and i % 500 == 0:
             print(f'  {i}/{len(paths)}', file=sys.stderr)
-        prev = old.pop(path, None)
-        try:
-            st = os.stat(path)
-        except OSError:
-            st = None
-        if not st or not prev or prev[:2] != (st.st_mtime_ns, st.st_size):
-            prev = None
-        if prev:
-            try:
-                meta, rows = json.loads(prev[2]) if prev[2] else (None, [])
-            except (TypeError, ValueError):
-                prev = None  # 单页缓存损坏，回读原件
-        if not prev:
+        hit = pages.lookup(path)
+        if hit:
+            st, (meta, rows) = hit
+        else:
             result = codex_page(path)
             if not result:
                 failed += 1
                 continue
-            path, st, meta, rows = result
-            body = json.dumps((meta, rows), ensure_ascii=False) if meta else None
-            changed.append((path, st.st_mtime_ns, st.st_size, body))
+            path, st, meta, rows, stable = result
+            if stable:
+                pages.stage(path, st, (meta, rows) if meta else None)
         if not meta:
             skipped += 1
             continue
@@ -407,18 +547,7 @@ def codex_refresh(force=False):
         e['rows'].extend(rows)
     for e in entries.values():
         e['rows'] = codex_sorted(e['rows'], len(e['paths']) > 1)
-    if force and failed:
-        sys.exit(f'sess: 有 {failed} 个文件或目录未能读取，保留原缓存')
-    # 同一缓存可以轮流查询不同的 SESS_CODEX_ROOT，只清理当前目录中已消失的文件。
-    roots = tuple(os.path.abspath(os.path.join(CODEX, d)) + os.sep for d in ('sessions', 'archived_sessions'))
-    obsolete = [p for p in old if p.startswith(roots)] if not errors else []
-    if cache and (changed or obsolete or force):
-        try:
-            codex_save(cache, changed, obsolete, force)
-        except (OSError, sqlite3.Error) as ex:
-            if force:
-                sys.exit(f'sess: 无法重建 Codex 缓存：{ex}')
-            print(f'sess: 无法保存增量，本次查询仍包含新记录：{ex}', file=sys.stderr)
+    pages.finish(failed)
     return entries, skipped
 
 
@@ -457,69 +586,69 @@ def files(days, src=None, sub=False):
     if src in (None, 'anti'):
         cands += [(f, 'anti') for f in anti_files(sub=sub)]
     for f, s in cands:
-        m = os.path.getmtime(f)
+        try:
+            m = os.path.getmtime(f)
+        except OSError as ex:
+            print(f'sess: 无法读取 {f}：{ex}', file=sys.stderr)
+            continue
         if days is None or time.time() - m <= days * 86400:
             out.append((m, f, s))
     return sorted(out, reverse=True)
 
 
-def anti_events(f, tools):
-    title, sub, parent, name = am(f)
+def anti_events(fh, tools, info):
+    title, sub, parent, name = info or ANTI_DEFAULT
     yield 'title', None, title or name, None
     briefed = False
-    with open(f, encoding='utf-8', errors='replace') as fh:
-        for raw in fh:
-            try:
-                o = json.loads(raw)
-            except ValueError:
+    for raw in fh:
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        t, ts, c = o.get('type'), o.get('created_at'), o.get('content') or ''
+        if t == 'USER_INPUT':
+            m = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', c, re.S)
+            s = (m.group(1) if m else c).strip()
+            if s and not sub:
+                yield 'user', ts, s, None
+        elif t == 'SYSTEM_MESSAGE' and sub:  # 子对话的任务书、追加指令、别的对话发来的消息都在这里；不带 [Message] 的是系统提醒
+            m = MSG.match(c)
+            if not m:
                 continue
-            t, ts, c = o.get('type'), o.get('created_at'), o.get('content') or ''
-            if t == 'USER_INPUT':
-                m = re.search(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', c, re.S)
-                s = (m.group(1) if m else c).strip()
-                if s and not sub:
-                    yield 'user', ts, s, None
-            elif t == 'SYSTEM_MESSAGE' and sub:  # 子对话的任务书、追加指令、别的对话发来的消息都在这里；不带 [Message] 的是系统提醒
-                m = MSG.match(c)
-                if not m:
-                    continue
-                sender, body = m.group(1), c[m.end():].rstrip().removesuffix('</SYSTEM_MESSAGE>').rstrip()
-                if '/' in sender:  # 本对话ID/task-N：后台命令跑完、定时巡检的通知
-                    if tools:
-                        yield 'result', ts, body, None
-                elif sender == parent:
-                    yield 'followup' if briefed else 'brief', ts, body, None
-                    briefed = True
-                else:
-                    yield f'recv:{sender[:8]}', ts, body, None
-            elif t == 'PLANNER_RESPONSE':
-                calls = o.get('tool_calls') or []
-                said = [x for x in calls if sub and x.get('name') in ('send_message', 'post_message')]  # 子对话的汇报写在这两个工具里
+            sender, body = m.group(1), c[m.end():].rstrip().removesuffix('</SYSTEM_MESSAGE>').rstrip()
+            if '/' in sender:  # 本对话ID/task-N：后台命令跑完、定时巡检的通知
                 if tools:
-                    for call in calls:
-                        if call in said:
-                            continue
-                        a = call.get('args') or {}
-                        body = a.get('CommandLine') or a.get('Path') or json.dumps(a, ensure_ascii=False)
-                        yield 'call', ts, f"{call.get('name')}: {body}", None
-                if c.strip():
-                    yield 'claude', ts, c.strip(), None
-                for call in said:
+                    yield 'result', ts, body, None
+            elif sender == parent:
+                yield 'followup' if briefed else 'brief', ts, body, None
+                briefed = True
+            else:
+                yield f'recv:{sender[:8]}', ts, body, None
+        elif t == 'PLANNER_RESPONSE':
+            calls = o.get('tool_calls') or []
+            said = [x for x in calls if sub and x.get('name') in ('send_message', 'post_message')]  # 子对话的汇报写在这两个工具里
+            if tools:
+                for call in calls:
+                    if call in said:
+                        continue
                     a = call.get('args') or {}
-                    if call.get('name') == 'post_message':
-                        yield 'report', ts, str(a.get('text') or ''), None
-                    else:
-                        to = str(a.get('Recipient') or '')
-                        yield 'report' if to == parent else f'sent:{to[:8]}', ts, str(a.get('Message') or ''), None
-            elif t == 'GENERIC' and tools and c:
-                yield 'result', ts, c, None
+                    body = a.get('CommandLine') or a.get('Path') or json.dumps(a, ensure_ascii=False)
+                    yield 'call', ts, f"{call.get('name')}: {body}", None
+            if c.strip():
+                yield 'claude', ts, c.strip(), None
+            for call in said:
+                a = call.get('args') or {}
+                if call.get('name') == 'post_message':
+                    yield 'report', ts, str(a.get('text') or ''), None
+                else:
+                    to = str(a.get('Recipient') or '')
+                    yield 'report' if to == parent else f'sent:{to[:8]}', ts, str(a.get('Message') or ''), None
+        elif t == 'GENERIC' and tools and c:
+            yield 'result', ts, c, None
 
 
 def events(f, tools=False, src='claude'):
     """逐条给出 (角色, 时间, 文字, 目录)。角色：title / user / claude（三个平台的 AI 回复都用这个）/ call / result。"""
-    if src == 'anti':
-        yield from anti_events(f, tools)
-        return
     if src == 'codex':
         e = cx(f)
         yield 'title', None, e['title'] or ' '.join(x for x in (e['nick'], e['task']) if x), None
@@ -534,63 +663,98 @@ def events(f, tools=False, src='claude'):
         for role, ts, s in rows:
             yield role, ts, s, e['cwd']
         return
-    rows, queued, sub = [], [], is_sub(f, src)
+    path = os.path.abspath(f)
+    cache = _caches.get(src) if not tools else None
+    deps = None
+    if src == 'anti':
+        info = anti_meta().get(anti_id(f))
+        deps = json.dumps(info, ensure_ascii=False)
+        parser, args = anti_events, (tools, info)
+    else:
+        sub = is_sub(f, src)
+        if sub:
+            cache = None
+        title = sub_meta(f).get('description', '') if sub else ''
+        parser, args = claude_events, (tools, sub, title)
+    if tools and src == 'anti':
+        # 工具日志可能非常大，逐条产出，不在内存中聚合。
+        try:
+            with open(path, encoding='utf-8', errors='replace') as fh:
+                yield from anti_events(fh, tools, info)
+        except OSError as ex:
+            print(f'sess: 无法读取 {path}：{ex}', file=sys.stderr)
+        return
+    hit = cache.lookup(path, deps) if cache else None
+    if hit:
+        yield from hit[1]
+        return
+    try:
+        st, rows, stable = read_snapshot(path, parser, *args, binary=src == 'claude')
+    except OSError as ex:
+        print(f'sess: 无法读取 {path}：{ex}', file=sys.stderr)
+        return
+    if stable and cache:
+        cache.stage(path, st, rows, deps)
+    yield from rows
+
+
+def claude_events(fh, tools, sub, title):
+    rows, queued = [], []
     briefed, handbacks = False, set()
     if sub:
-        rows.append(('title', None, sub_meta(f).get('description', ''), None))
-    with open(f, 'rb') as fh:
-        for raw in fh:
-            if not any(k in raw for k in KEEP):
+        rows.append(('title', None, title, None))
+    for raw in fh:
+        if not any(k in raw for k in KEEP):
+            continue
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        t = o.get('type')
+        if t == 'custom-title':
+            rows.append(('title', None, o.get('customTitle', ''), None))
+            continue
+        if o.get('isSidechain') and not sub:
+            continue
+        if t == 'attachment':  # 用户在 AI 干活途中插进来的话
+            a = o.get('attachment') or {}
+            if a.get('type') == 'queued_command' and (a.get('origin') or {}).get('kind') == 'human':
+                s = user_said(a.get('prompt'))
+                if s:
+                    queued.append(len(rows))
+                    rows.append(('user', o.get('timestamp'), s, o.get('cwd')))
+            continue
+        if t not in ('user', 'assistant'):
+            continue
+        c = (o.get('message') or {}).get('content')
+        ts, cwd = o.get('timestamp'), o.get('cwd')
+        if sub and t == 'user':
+            if (o.get('origin') or {}).get('kind') == 'coordinator':  # 主代理中途追加的指令
+                s = text_of(c).strip().removeprefix(COORD_HEAD).strip().removesuffix(COORD_TAIL).strip()
+                rows.append(('followup', ts, s, cwd))
                 continue
-            try:
-                o = json.loads(raw)
-            except ValueError:
+            if not briefed and not o.get('isMeta'):  # 第一条 user 记录是任务书
+                briefed = True
+                rows.append(('brief', ts, text_of(c).strip(), cwd))
                 continue
-            t = o.get('type')
-            if t == 'custom-title':
-                rows.append(('title', None, o.get('customTitle', ''), None))
-                continue
-            if o.get('isSidechain') and not sub:
-                continue
-            if t == 'attachment':  # 用户在 AI 干活途中插进来的话
-                a = o.get('attachment') or {}
-                if a.get('type') == 'queued_command' and (a.get('origin') or {}).get('kind') == 'human':
-                    s = user_said(a.get('prompt'))
-                    if s:
-                        queued.append(len(rows))
-                        rows.append(('user', o.get('timestamp'), s, o.get('cwd')))
-                continue
-            if t not in ('user', 'assistant'):
-                continue
-            c = (o.get('message') or {}).get('content')
-            ts, cwd = o.get('timestamp'), o.get('cwd')
-            if sub and t == 'user':
-                if (o.get('origin') or {}).get('kind') == 'coordinator':  # 主代理中途追加的指令
-                    s = text_of(c).strip().removeprefix(COORD_HEAD).strip().removesuffix(COORD_TAIL).strip()
-                    rows.append(('followup', ts, s, cwd))
+        if o.get('isMeta'):
+            continue
+        if isinstance(c, list):
+            for b in c:
+                if not isinstance(b, dict):
                     continue
-                if not briefed and not o.get('isMeta'):  # 第一条 user 记录是任务书
-                    briefed = True
-                    rows.append(('brief', ts, text_of(c).strip(), cwd))
-                    continue
-            if o.get('isMeta'):
-                continue
-            if isinstance(c, list):
-                for b in c:
-                    if not isinstance(b, dict):
-                        continue
-                    if b.get('type') == 'tool_use' and b.get('name') == 'SubagentHandback':  # 子代理的汇报
-                        handbacks.add(b.get('id'))
-                        rows.append(('report', ts, str((b.get('input') or {}).get('message') or ''), cwd))
-                    elif tools and b.get('type') == 'tool_use':
-                        inp = b.get('input') or {}
-                        body = inp.get('command') or inp.get('prompt') or json.dumps(inp, ensure_ascii=False)
-                        rows.append(('call', ts, f"{b.get('name')}: {body}", cwd))
-                    elif tools and b.get('type') == 'tool_result' and b.get('tool_use_id') not in handbacks:
-                        rows.append(('result', ts, text_of(b.get('content')), cwd))
-            s = text_of(c).strip() if t == 'assistant' else user_said(c) if human(o, sub) else ''
-            if s:
-                rows.append(('claude' if t == 'assistant' else 'user', ts, s, cwd))
+                if b.get('type') == 'tool_use' and b.get('name') == 'SubagentHandback':  # 子代理的汇报
+                    handbacks.add(b.get('id'))
+                    rows.append(('report', ts, str((b.get('input') or {}).get('message') or ''), cwd))
+                elif tools and b.get('type') == 'tool_use':
+                    inp = b.get('input') or {}
+                    body = inp.get('command') or inp.get('prompt') or json.dumps(inp, ensure_ascii=False)
+                    rows.append(('call', ts, f"{b.get('name')}: {body}", cwd))
+                elif tools and b.get('type') == 'tool_result' and b.get('tool_use_id') not in handbacks:
+                    rows.append(('result', ts, text_of(b.get('content')), cwd))
+        s = text_of(c).strip() if t == 'assistant' else user_said(c) if human(o, sub) else ''
+        if s:
+            rows.append(('claude' if t == 'assistant' else 'user', ts, s, cwd))
     # 插话有一部分会紧接着再记成一条普通的用户消息，这种只留普通的那条
     for i in queued:
         later = [r for k, r in enumerate(rows[i + 1:], i + 1) if r and r[0] == 'user' and k not in queued][:3]
@@ -874,6 +1038,9 @@ def cmd_show(a):
         print(f'【{tag}】', body, '' if role in ('call', 'result') else '\n')
 
 
+_caches = {}
+
+
 def main():
     ap = argparse.ArgumentParser(prog='sess', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -899,9 +1066,20 @@ def main():
     if 'days_default' in a:
         a.days = None if a.all else a.days if a.days is not None else a.days_default
     try:
+        if a.cmd != 'codex-build':
+            if a.src in (None, 'claude'):
+                _caches['claude'] = BodyCache('claude', ROOT, claude_events)
+            if a.src in (None, 'anti'):
+                anti_meta()
+                if _anti_complete:
+                    _caches['anti'] = BodyCache('anti', ANTI, anti_events)
         a.fn(a)
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    finally:
+        for pages in _caches.values():
+            pages.finish()
+        _caches.clear()
 
 
 if __name__ == '__main__':
